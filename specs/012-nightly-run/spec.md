@@ -1,6 +1,6 @@
 # 012 · Нічний пакетний прогін
 
-**Статус:** implemented · **Версія:** 1.0 · **Дата:** 2026-11-24
+**Статус:** implemented · **Версія:** 1.1 · **Дата:** 2026-11-29
 **Залежить від:** 002 · **Модулі:** `cli.py`, `pipeline.py`
 
 ## 1. Проблема
@@ -32,7 +32,7 @@
 | NIGHT-R1 | `audiotube run --force-describe` МУСИТЬ генерувати метадані через LLM навіть тоді, коли sidecar YAML уже існує. |
 | NIGHT-R2 | `--force-describe` зберігає ручні поля YAML згідно з PIPE-R7 (privacy, mode, category, background тощо). |
 | NIGHT-R3 | `audiotube run --limit N` МУСИТЬ обробити щонайбільше N задач черги за один запуск; N ≥ 1. |
-| NIGHT-R4 | Без нових прапорців `run` поводиться як раніше: наявний валідний YAML не перегенеровується. |
+| NIGHT-R4 | Без нових прапорців `run` не перегенеровує **повний** YAML (з описом і главами). Неповний YAML від `sync` доповнюється через LLM (spec 018, DESC-R1). |
 | NIGHT-R5 | Обробляються лише задачі зі статусом `new`, `transcribed`, `described`; `rendered`, `uploaded`, `done` не чіпаються навіть із `--force-describe`. |
 | NIGHT-R6 | Перерваний прогін відновлюється з БД: повторний запуск не дублює транскрипти, метадані чи відео. |
 | NIGHT-R7 | `--limit` діє на кроки конвеєра; блок `--upload`/`auto_upload` лишається окремим. |
@@ -62,7 +62,7 @@ audiotube run --force-describe --limit 10
 | ID | Given / When / Then | Тест |
 |----|---------------------|------|
 | NIGHT-AC1 | **Given** YAML від `sync` без опису **When** `run --force-describe` **Then** LLM викликано і YAML має опис/глави | `test_nightly_run.py::test_run_force_describe_regenerates_sync_sidecar` |
-| NIGHT-AC2 | **Given** такий самий YAML **When** `run` без прапорця **Then** LLM не викликається | `test_nightly_run.py::test_run_without_flag_keeps_sync_sidecar` |
+| NIGHT-AC2 | **Given** повний YAML (опис і глави) **When** `run` без прапорця **Then** LLM не викликається, файл не змінюється | `test_nightly_run.py::test_run_without_flag_keeps_complete_sidecar` |
 | NIGHT-AC3 | **Given** 3 задачі **When** `--limit 2` **Then** оброблено 2 | `test_nightly_run.py::test_limit_processes_only_n_jobs` |
 | NIGHT-AC4 | **Given** відрендерена задача **When** `run --force-describe` **Then** її не чіпають | `test_nightly_run.py::test_rendered_jobs_are_never_touched` |
 | NIGHT-AC5 | прапорці доступні у CLI | `test_nightly_run.py::test_parser_accepts_nightly_flags` |
@@ -75,6 +75,9 @@ I — LLM лише на кроці `describe`, решта — детерміно
 без явного `--force-describe`/`--force`; VI — жодних зовнішніх записів, лише локальні
 Whisper/Ollama та файли; VII — тести без мережі, Whisper і LLM замокані; VIII — локальні
 бекенди; IX — повідомлення українською.
+
+> **v1.1 (2026-11-29):** неповний YAML від `sync` більше не блокує `describe`:
+> `run` без `--force-describe` доповнює опис і глави, зберігаючи ручні поля (spec 018).
 
 ## 9. Відкриті питання
 

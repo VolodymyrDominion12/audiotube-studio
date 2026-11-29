@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 from pathlib import Path
 
@@ -24,6 +25,7 @@ COST_READ = 1
 COST_CAPTION = 400
 RETRIABLE_STATUS = {500, 502, 503, 504}
 PRIVACY_VALUES = ("public", "unlisted", "private")
+_CHAPTER_LINE = re.compile(r"(?m)^\s*(?:\d{1,2}:)?\d{1,2}:\d{2}\s+\S")
 
 
 class YouTubeError(RuntimeError):
@@ -74,6 +76,35 @@ def build_service(cfg: Config, interactive: bool = True):
     from googleapiclient.discovery import build
 
     return build("youtube", "v3", credentials=get_credentials(cfg, interactive), cache_discovery=False)
+
+
+def has_chapters(text: str) -> bool:
+    """Чи є в описі рядок із таймкодом — ознака вже доданих розділів."""
+    return bool(_CHAPTER_LINE.search(text or ""))
+
+
+def merge_youtube_description(
+    current: str, target: str, chapters: str = "", *, force: bool = False
+) -> str | None:
+    """Вирішує, який опис записати на YouTube (spec 018, DESC-R9).
+
+    None — змінювати нічого: текст уже актуальний, уже має таймкоди або додавати нічого.
+    Без `force` наявний ручний текст не видаляється: до нього дописується блок «Зміст:».
+    """
+    current = (current or "").strip()
+    target = (target or "").strip()
+    chapters = (chapters or "").strip()
+    if force:
+        return target if target and target != current else None
+    if not current:
+        return target or None
+    if current == target:
+        return None
+    if has_chapters(current):
+        return None
+    if not chapters:
+        return None
+    return f"{current}\n\n{chapters}"
 
 
 def video_body(meta: VideoMeta, cfg: Config) -> dict:
@@ -195,6 +226,46 @@ class Publisher:
                 self.log(f"    ! субтитри не додано (HTTP {e.resp.status}): {e}")
                 return None
             raise
+
+    # --- опис ----------------------------------------------------------------
+    def update_description(
+        self, video_id: str, description: str, chapters: str = "", *, force: bool = False
+    ) -> str:
+        """Оновлює лише `snippet.description`, зберігаючи назву, теги й категорію.
+
+        Повертає `updated` або `unchanged`. Квота: читання + запис лише тоді,
+        коли опис справді треба змінити (spec 018, DESC-R10).
+        """
+        self._spend(COST_READ, "поточний опис відео")
+        items = self.yt.videos().list(part="snippet", id=video_id).execute().get("items", [])
+        if not items:
+            raise YouTubeError(f"відео {video_id} не знайдено на каналі")
+        snippet = dict(items[0].get("snippet") or {})
+        current = str(snippet.get("description") or "")
+        new_text = merge_youtube_description(
+            current, description, chapters, force=force
+        )
+        if new_text is None:
+            return "unchanged"
+
+        title = str(snippet.get("title") or "").strip()
+        if not title:
+            raise YouTubeError(f"у відео {video_id} немає назви — YouTube не прийме оновлення")
+
+        self._spend(COST_WRITE, "оновлення опису відео")
+        new_snippet: dict = {
+            "title": title,
+            "description": new_text,
+        }
+        for key in ("tags", "categoryId", "defaultLanguage", "defaultAudioLanguage"):
+            value = snippet.get(key)
+            if value is not None:
+                new_snippet[key] = value
+        new_snippet.setdefault("categoryId", self.cfg.youtube.category_id)
+        self.yt.videos().update(
+            part="snippet", body={"id": video_id, "snippet": new_snippet}
+        ).execute()
+        return "updated"
 
     # --- приватність -----------------------------------------------------------
     def set_privacy(self, video_id: str, privacy: str) -> str:

@@ -57,6 +57,7 @@ draft → approved → in-progress → implemented
 | 015 | [«Ноутбуки»: акордеон із лінивим завантаженням переказів](015-webui-notebook-accordion/spec.md) | implemented | `webui.py` |
 | 016 | [Публікація через справжній браузер](016-browser-publish/spec.md) | implemented | `browser_publish.py`, `cli.py`, `webui.py` |
 | 017 | [Головна сторінка: групи ноутбуків, ліниві задачі, синк ноутбука](017-webui-notebook-groups/spec.md) | implemented | `webui.py`, `db.py` |
+| 018 | [Описи й таймкоди для готових відео](018-descriptions-backfill/spec.md) | implemented | `metadata.py`, `pipeline.py`, `youtube.py`, `browser_publish.py`, `cli.py` |
 
 Спеки 001–004 написані **після** коду (reverse-engineered): вони фіксують поточну поведінку
 як контракт, щоб подальші зміни не ламали її непомітно.

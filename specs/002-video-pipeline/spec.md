@@ -1,6 +1,6 @@
 # 002 · Конвеєр аудіо → відео
 
-**Статус:** implemented (as-built) · **Версія:** 1.0 · **Дата:** 2026-11-21
+**Статус:** implemented (as-built) · **Версія:** 1.1 · **Дата:** 2026-11-29
 **Модулі:** `pipeline.py`, `transcribe.py`, `transcript.py`, `planner.py`, `llm.py`, `metadata.py`, `visuals.py`, `render.py`
 **Детальний дизайн:** [docs/01_CONCEPT.md](../../docs/01_CONCEPT.md), [docs/04_LLM_AND_WHISPER.md](../../docs/04_LLM_AND_WHISPER.md)
 
@@ -28,13 +28,17 @@ roadmap у [docs/03](../../docs/03_ANALYSIS_AND_NEXT_STEPS.md#7-що-робит�
 | PIPE-R1 | Статуси задачі йдуть лише вперед: `new → transcribed → described → rendered → uploaded → done`. |
 | PIPE-R2 | `transcribe` пише `workspace/<slug>/transcript.json` і `subtitles.srt`; бекенд: faster-whisper / whisper.cpp / OpenAI-сумісний / none. |
 | PIPE-R3 | Порожній транскрипт — помилка, а не успіх. |
-| PIPE-R4 | `describe` генерує через LLM назву, опис, теги, глави, `visual_keywords` і пише sidecar YAML. |
+| PIPE-R4 | `describe` генерує через LLM назву, опис, теги, глави, `visual_keywords` і пише sidecar YAML. Неповний sidecar (без опису або глав, зокрема заготовка від `sync`) доповнюється без `--force`; повний — лише з `--force` (spec 018, DESC-R1/R2). |
 | PIPE-R5 | Невалідний JSON від LLM нормалізується; за потреби — `llm.retries` спроб виправлення. |
 | PIPE-R6 | Глави: відсортовані, без дублів, перша з 0:00, не за межами тривалості. |
 | PIPE-R7 | `describe --force` зберігає ручні поля (privacy, background, mode, category, …). |
 | PIPE-R8 | `render` створює `output/<slug>.mp4` + `.jpg`; фон — з `assets/` за категорією/ключовими словами, або згенерований абстрактний. |
 | PIPE-R9 | Рендер працює, навіть якщо транскрипція/опис не вдалися (необов'язкові кроки). |
 | PIPE-R10 | Повторний `render` без `--force` нічого не робить. |
+
+> **v1.1 (2026-11-29):** `describe` більше не вважає YAML від `sync` готовими метаданими:
+> якщо в ньому немає опису або глав, LLM-генерація виконується без `--force`, а наявні
+> непорожні поля й службові ключі YAML зберігаються. Деталі — spec 018.
 
 ## 6. Інтерфейси
 

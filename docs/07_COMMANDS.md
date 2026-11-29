@@ -23,7 +23,9 @@ audiotube doctor                 # перевірка середовища, ко
 | `scan` | реєструє нові аудіо з `inbox/` у базі |
 | `transcribe` | Whisper → `transcript.json` + `subtitles.srt` |
 | `subtitles` | перебудовує SRT з наявного транскрипту (spec 009) |
-| `describe` (`plan`) | LLM → назва, опис, теги, глави, плейлист |
+| `describe` (`plan`) | LLM → назва, опис, теги, глави, плейлист; доповнює неповний YAML |
+| `backfill` | догенерувати описи й таймкоди для вже зроблених відео (spec 018) |
+| `youtube-descriptions` | оновити опис і таймкоди вже завантажених на YouTube відео (spec 018) |
 | `render` | FFmpeg → `output/<slug>.mp4` + обкладинка `.jpg` |
 | `auth` | одноразова авторизація YouTube (браузер) |
 | `upload` | завантаження на YouTube + обкладинка + субтитри + плейлист |
@@ -76,7 +78,8 @@ ID=185
 
 audiotube transcribe $ID            # ~6,5 хв на 16 хв аудіо (CPU, модель small)
 audiotube subtitles $ID             # перебудувати SRT за правилами spec 009 (без Whisper)
-audiotube describe --force $ID      # LLM ~20 хв на CPU; --force потрібен, бо sync уже створив YAML
+audiotube describe $ID              # LLM ~20 хв на CPU; неповний YAML від sync доповниться сам
+audiotube describe --force $ID      # перегенерувати весь YAML (ручні поля збережуться)
 audiotube render $ID                # ~1 хв на 16-хв відео
 audiotube upload $ID                # приватно (youtube.default_privacy)
 audiotube publish $ID               # зробити публічним
@@ -111,6 +114,7 @@ audiotube browser-upload                  # усі rendered/uploaded; типов
 audiotube browser-upload 185 --review     # заповнити все; клік і закриття діалогу — людина
 audiotube browser-upload 185 --dry-run    # перевірити доступ і план, без завантаження файлу
 audiotube browser-upload 185 --keep-open  # лишити вікно відкритим
+audiotube youtube-descriptions --browser  # оновити опис/таймкоди без Data API
 ```
 
 Профіль — `data/browser/youtube/` (окремий від вашого Chrome), скриншоти помилок —
@@ -118,6 +122,28 @@ audiotube browser-upload 185 --keep-open  # лишити вікно відкри
 `uploads` і статуси `uploaded`/`done` ті самі. Режим інтерактивний: демон і systemd його не
 використовують. `publish_at` не підтримується; плейлисти не змінюються. Обкладинка й
 субтитри — best-effort (попередження в журналі, публікація не падає).
+
+### Описи й таймкоди для готових відео (spec 018)
+
+```bash
+audiotube backfill --dry-run              # план: які відео без опису/глав
+audiotube backfill --limit 5              # 5 задач за запуск, LLM на готовому транскрипті
+audiotube backfill 185                    # конкретна задача
+audiotube backfill --force                # перегенерувати повний YAML
+
+audiotube youtube-descriptions --dry-run  # план без звернень до YouTube
+audiotube youtube-descriptions --limit 10 # оновити до 10 відео (API)
+audiotube youtube-descriptions 185        # конкретне відео
+audiotube youtube-descriptions --force    # замінити наявний опис, а не доповнювати
+audiotube youtube-descriptions --browser  # через UI Studio: без Data API і квоти
+```
+
+`backfill` бере лише `rendered/uploaded/done` з наявним транскриптом (Whisper не запускає) і
+дописує в YAML відсутній опис/глави. `youtube-descriptions` працює з задачами, у яких є
+`video_id`: без `--force` додає повний локальний опис у порожнє поле або блок `Зміст:` у кінець
+наявного тексту, а якщо таймкоди вже є — пропускає. API змінює лише `description` (назва, теги,
+приватність лишаються), квота — 1 + 50 одиниць на відео; браузерний режим квоту не витрачає,
+але завжди замінює опис повним локальним текстом (поточний текст він не читає).
 
 ## 4. Пакетно
 
@@ -144,10 +170,11 @@ audiotube watch --once              # один прохід і вихід
 > `--upload` є помилкою. Задачі з наявним відео не перезаписуються. `--limit N` обмежує запуск,
 > повторний запуск продовжує з місця зупинки.
 
-> `sync` створює YAML-заготовку з назвою, тому звичайний `run` вважає метадані готовими й **не
-> кличе LLM**. Для опису, тегів і глав потрібен `--force-describe` (ручні `privacy`, `mode`,
-> `background` при цьому зберігаються). `--limit N` обробляє перші N задач за id; перерваний
-> прогін продовжується з того самого місця — просто запустіть команду ще раз.
+> `sync` створює YAML-заготовку з назвою. Якщо в ній немає опису або глав, звичайний `run`
+> доповнить їх через LLM; **повний** YAML без `--force-describe` не перегенеровується (ручні
+> `privacy`, `mode`, `background` і службові ключі `sync` зберігаються). `--limit N` обробляє
+> перші N задач за id; перерваний прогін продовжується з того самого місця — просто запустіть
+> команду ще раз.
 
 > `run` і `watch` беруть **усю** чергу. Для 200 задач це дні безперервного CPU — для потоку
 > використовуйте демон.

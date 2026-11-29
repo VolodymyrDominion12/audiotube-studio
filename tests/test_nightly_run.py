@@ -62,12 +62,16 @@ class NightlyRunTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _add_audio(self, name: str) -> Path:
+    def _add_audio(self, name: str, *, complete: bool = False) -> Path:
         audio = self.tmp / "inbox" / name
         audio.write_bytes(b"fake-audio")
-        audio.with_suffix(".yaml").write_text(
-            "title: Назва з sync\nprivacy: private\nnotebook: test\n", encoding="utf-8"
-        )
+        sidecar = "title: Назва з sync\nprivacy: private\nnotebook: test\n"
+        if complete:
+            sidecar += (
+                "description: Готовий опис.\n"
+                "chapters:\n  - \"00:00 Вступ\"\n  - \"00:04 Далі\"\n"
+            )
+        audio.with_suffix(".yaml").write_text(sidecar, encoding="utf-8")
         return audio
 
     def test_parser_accepts_nightly_flags(self):
@@ -93,9 +97,9 @@ class NightlyRunTests(unittest.TestCase):
         self.assertEqual(meta.privacy, "private")
         self.assertEqual([c.title for c in meta.chapters], ["Вступ", "Далі"])
 
-    def test_run_without_flag_keeps_sync_sidecar(self):
-        """NIGHT-AC2: без прапорця наявний YAML не перегенеровується."""
-        audio = self._add_audio("Тема.mp3")
+    def test_run_without_flag_keeps_complete_sidecar(self):
+        """NIGHT-AC2: без прапорця повний YAML (опис і глави) не перегенеровується."""
+        audio = self._add_audio("Тема.mp3", complete=True)
         before = audio.with_suffix(".yaml").read_text(encoding="utf-8")
         with mock.patch("audiotube.pipeline.transcribe_audio", side_effect=fake_transcribe), \
                 mock.patch("audiotube.pipeline.generate_plan", side_effect=fake_plan) as plan:

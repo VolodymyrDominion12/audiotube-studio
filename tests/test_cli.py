@@ -56,7 +56,10 @@ class CLITests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 main(["--help"])
         text = parser_out.getvalue()
-        for command in ("transcribe", "describe", "web", "watch", "doctor"):
+        for command in (
+            "transcribe", "describe", "backfill", "youtube-descriptions",
+            "web", "watch", "doctor",
+        ):
             self.assertIn(command, text)
 
     def test_status_and_scan(self):

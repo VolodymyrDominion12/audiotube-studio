@@ -18,6 +18,7 @@ from audiotube.metadata import (
     MetadataError,
     load_meta,
     merge_generated_meta,
+    merge_missing_meta,
     sidecar_path,
     slugify,
     title_from_filename,
@@ -116,7 +117,9 @@ class Pipeline:
     # --- метадані ----------------------------------------------------------
     def describe(self, job: Job, force: bool = False) -> Job:
         workdir = self.cfg.workspace / job.slug
-        transcript_path = job.transcript or (workdir / TRANSCRIPT_NAME)
+        transcript_path = job.transcript if job.transcript and job.transcript.exists() else (
+            workdir / TRANSCRIPT_NAME
+        )
         if not transcript_path.exists():
             if job.status in ("new", "transcribed"):
                 self.log(f"[{job.id}] спершу транскрипція…")
@@ -126,17 +129,23 @@ class Pipeline:
                 return self._fail(job, f"немає транскрипту: {transcript_path} (спершу transcribe)")
 
         side = sidecar_path(job.audio)
-        if side.exists() and not force:
+        existing = None
+        if side.exists():
             try:
-                load_meta(job.audio)  # перевіряємо, що ручний YAML валідний
+                existing = load_meta(job.audio)  # перевіряємо, що ручний YAML валідний
             except MetadataError as e:
                 return self._fail(job, str(e))
-            self.log(f"[{job.id}] метадані вже є ({side.name}); перегенерувати: describe --force")
-            return self.db.update(
-                job.id,
-                status=self._next_status(job.status, "described"),
-                error=None,
-            )
+            # spec 018: YAML від sync — це заготовка, а не готові метадані
+            complete = bool(existing.description.strip() and existing.chapters)
+            if complete and not force:
+                self.log(f"[{job.id}] метадані вже є ({side.name}); перегенерувати: describe --force")
+                return self.db.update(
+                    job.id,
+                    status=self._next_status(job.status, "described"),
+                    error=None,
+                )
+            if not complete:
+                self.log(f"[{job.id}] sidecar неповний — доповнюю опис і глави через LLM")
 
         try:
             transcript = Transcript.load(transcript_path)
@@ -145,8 +154,11 @@ class Pipeline:
             plan = generate_plan(transcript, self.cfg, fallback_title=fallback_title)
             generated = plan_to_meta(plan)
             generated.visual_keywords = plan.visual_keywords
-            if side.exists():
-                generated = merge_generated_meta(load_meta(job.audio), generated)
+            if existing is not None:
+                if force:
+                    generated = merge_generated_meta(existing, generated)
+                else:
+                    generated = merge_missing_meta(existing, generated)
             header = (
                 f"Згенеровано автоматично {datetime.now().strftime('%Y-%m-%d %H:%M')} "
                 f"({self.cfg.llm.provider}/{self.cfg.llm.model}). Перевірте перед публікацією."

@@ -85,9 +85,9 @@ audiotube status
 
 Пропустити окремі кроки: `audiotube run --no-transcribe`, `--no-describe`, `--no-render`.
 
-`sync` уже створює YAML-заготовку, тому для повного опису, тегів і глав потрібен
-`audiotube run --force-describe`. Обмежити нічний прогін: `--limit N` (наприклад,
-`audiotube run --force-describe --limit 10`).
+`sync` створює YAML-заготовку з назвою. Якщо в ній ще немає опису або глав, `describe`/`run`
+доповнить їх через LLM автоматично; повний YAML без `--force-describe` не перегенеровується.
+Обмежити нічний прогін: `--limit N` (наприклад, `audiotube run --limit 10`).
 
 Дорендерити всі аудіо, у яких ще немає відео, і **нічого не заливати на YouTube**:
 
@@ -214,7 +214,37 @@ publish_at: 2026-10-25T18:00:00+03:00
 ```
 
 Пріоритет джерел: YAML поруч з аудіо → назва з імені файлу. Поля, яких немає, беруться з `config.yaml`.
-`describe --force` перегенерує контент, зберігаючи ручні `mode/category/background/privacy/publish_at`.
+`describe` доповнює неповний YAML (немає опису або глав) і зберігає ручні поля; `describe --force`
+перегенеровує весь контент, зберігаючи `mode/category/background/privacy/publish_at` і службові
+ключі `sync` (`notebook`, `artifact_id`, `source`, `generated_at`).
+
+Опис для YouTube складається з тексту, блоку `Зміст:` з таймкодами (перший — `00:00`) і footer
+з `config.yaml`. Таймкоди генеруються окремо від опису, тому в самому тексті опису їх немає —
+вони завжди додаються в кінці.
+
+### Описи й таймкоди для готових відео
+
+```bash
+audiotube backfill --dry-run          # що буде догенеровано, без LLM
+audiotube backfill --limit 5          # 5 задач за запуск (LLM на локальному CPU — повільно)
+audiotube backfill 185                # конкретна задача
+audiotube backfill --force            # перегенерувати навіть повний YAML
+
+audiotube youtube-descriptions --dry-run        # план без запитів до YouTube
+audiotube youtube-descriptions --limit 10       # оновити до 10 відео
+audiotube youtube-descriptions 185              # конкретне відео
+audiotube youtube-descriptions --force          # замінити наявний опис на YouTube
+audiotube youtube-descriptions --browser        # через UI Studio, без Data API і квоти
+```
+
+`backfill` проходить `rendered/uploaded/done`, бере **готовий** транскрипт (Whisper не
+запускається) і дописує в YAML лише те, чого там немає. `youtube-descriptions` працює лише
+з задачами, у яких є `video_id`: без `--force` він не видаляє наявний текст, а додає повний
+локальний опис у порожнє поле або блок `Зміст:` у кінець; повторний запуск нічого не змінює.
+API-режим змінює лише `description`, зберігаючи назву, теги й приватність; квота — 1 + 50
+одиниць на відео. Браузерний режим (`--browser`) не вміє прочитати поточний опис, тому завжди
+замінює його повним локальним текстом. Якщо локального опису ще немає, спершу виконайте
+`backfill`.
 
 ## Фони
 
@@ -269,6 +299,7 @@ audiotube browser-upload                     # усі відрендерені; 
 audiotube browser-upload 185 --review        # заповнити все; публікуєте й закриваєте діалог ви
 audiotube browser-upload 185 --dry-run       # перевірити доступ і план, без завантаження
 audiotube browser-upload 185 --keep-open     # не закривати вікно після роботи
+audiotube youtube-descriptions --browser     # оновити опис і таймкоди вже завантажених
 ```
 
 Що робиться у Studio: вибір файлу, назва, опис із footer, теги, «не для дітей», позначка

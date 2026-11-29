@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from audiotube.config import Config
 
@@ -56,6 +56,9 @@ class Chapter(BaseModel):
 
 
 class VideoMeta(BaseModel):
+    # службові ключі sync (notebook, artifact_id, source, generated_at…) зберігаємо як є
+    model_config = ConfigDict(extra="allow")
+
     title: str
     description: str = ""
     tags: list[str] = Field(default_factory=list)
@@ -122,16 +125,23 @@ class VideoMeta(BaseModel):
             total += cost
         return out
 
+    def chapters_block(self) -> str:
+        """Блок «Зміст:» для опису YouTube (порожній, якщо глав немає)."""
+        if not self.chapters:
+            return ""
+        chapters = list(self.chapters)
+        # YouTube розпізнає розділи, лише якщо перший починається з 0:00
+        if not re.fullmatch(r"0?0:00|0:00:00", chapters[0].time):
+            chapters.insert(0, Chapter(time="00:00", title="Вступ"))
+        return "Зміст:\n" + "\n".join(f"{c.time} {c.title}" for c in chapters)
+
     def youtube_description(self, footer: str = "") -> str:
         parts = []
         if self.description.strip():
             parts.append(self.description.strip())
-        if self.chapters:
-            chapters = list(self.chapters)
-            # YouTube розпізнає розділи, лише якщо перший починається з 0:00
-            if not re.fullmatch(r"0?0:00|0:00:00", chapters[0].time):
-                chapters.insert(0, Chapter(time="00:00", title="Вступ"))
-            parts.append("Зміст:\n" + "\n".join(f"{c.time} {c.title}" for c in chapters))
+        chapters = self.chapters_block()
+        if chapters:
+            parts.append(chapters)
         if footer.strip():
             parts.append(footer.strip())
         text = re.sub(r"[<>]", "", "\n\n".join(parts))
@@ -256,6 +266,19 @@ def dump_sidecar(meta: VideoMeta, header: str = "") -> str:
     lines.append("# Публікація")
     lines.append(f"privacy: {_yaml_scalar(meta.privacy)}")
     lines.append(f"publish_at: {_yaml_scalar(meta.publish_at.isoformat() if meta.publish_at else None)}")
+    extras = {
+        key: value
+        for key, value in (meta.model_extra or {}).items()
+        if key not in VideoMeta.model_fields
+    }
+    if extras:
+        lines.append("")
+        lines.append("# Службові поля (зберігаються під час генерації)")
+        lines.extend(
+            yaml.safe_dump(extras, allow_unicode=True, sort_keys=False, default_flow_style=False)
+            .rstrip()
+            .splitlines()
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -267,7 +290,7 @@ def write_sidecar(audio: Path, meta: VideoMeta, header: str = "") -> Path:
 
 def merge_generated_meta(existing: VideoMeta, generated: VideoMeta) -> VideoMeta:
     """Згенерований контент + ручні налаштування (візуал, публікація) з наявного файлу."""
-    return generated.model_copy(
+    merged = generated.model_copy(
         update={
             "mode": existing.mode,
             "category": existing.category,
@@ -277,3 +300,30 @@ def merge_generated_meta(existing: VideoMeta, generated: VideoMeta) -> VideoMeta
             "thumbnail_text": existing.thumbnail_text or generated.thumbnail_text,
         }
     )
+    if existing.model_extra:
+        data = merged.model_dump()
+        data.update(existing.model_extra)
+        merged = VideoMeta.model_validate(data)
+    return merged
+
+
+def merge_missing_meta(existing: VideoMeta, generated: VideoMeta) -> VideoMeta:
+    """Доповнює sidecar лише тим, чого в ньому немає (spec 018, DESC-R2).
+
+    Назва, опис, теги, плейлист, глави, обкладинка й ключові слова, які вже є,
+    лишаються ручними; візуальні та публікаційні поля теж не чіпаємо.
+    """
+    updates: dict[str, object] = {}
+    if not existing.description.strip() and generated.description.strip():
+        updates["description"] = generated.description
+    if not existing.tags and generated.tags:
+        updates["tags"] = generated.tags
+    if not existing.playlist and generated.playlist:
+        updates["playlist"] = generated.playlist
+    if not existing.chapters and generated.chapters:
+        updates["chapters"] = generated.chapters
+    if not existing.visual_keywords and generated.visual_keywords:
+        updates["visual_keywords"] = generated.visual_keywords
+    if not existing.thumbnail_text and generated.thumbnail_text:
+        updates["thumbnail_text"] = generated.thumbnail_text
+    return existing.model_copy(update=updates)

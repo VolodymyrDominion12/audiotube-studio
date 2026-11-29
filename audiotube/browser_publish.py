@@ -192,6 +192,8 @@ class StudioDriver(Protocol):
         captions: Path | None,
     ) -> PublishOutcome: ...
 
+    def update_description(self, video_id: str, meta: VideoMeta) -> bool: ...
+
     def close(self) -> None: ...
 
 
@@ -745,6 +747,27 @@ class PlaywrightStudio:
         self._finish_assets(video_id, plan, out)
         return out
 
+    def update_description(self, video_id: str, meta: VideoMeta) -> bool:
+        """Замінює опис на сторінці редагування Studio (spec 018, DESC-R11)."""
+        plan = build_plan(meta, self.cfg)
+        try:
+            self._ensure_open("переходу до редагування опису")
+            self.page.goto(
+                f"{STUDIO_URL}video/{video_id}/edit",
+                wait_until="domcontentloaded",
+                timeout=90_000,
+            )
+            self.session.dismiss_consent()
+            description = self._wait_visible("#description-textarea #textbox", timeout=60)
+            self._fill_editable(description, plan.description)
+            if not self._save_edit_page():
+                raise BrowserError("кнопка «Зберегти» не підтвердила зміну опису")
+            self.log("опис оновлено")
+            return True
+        except Exception as exc:  # noqa: BLE001 — одна задача не має валити решту
+            shot = "" if "Скриншот:" in str(exc) else self._screenshot("description-error")
+            raise BrowserError(f"{exc}{shot}") from exc
+
     def _finish_assets(self, video_id: str, plan: PublishPlan, out: PublishOutcome) -> None:
         if plan.thumbnail and not out.thumbnail:
             out.thumbnail = self._set_thumbnail(video_id, plan.thumbnail, out.warnings)
@@ -1203,7 +1226,7 @@ class PlaywrightStudio:
         deadline = time.monotonic() + (6.0 if allow_disabled else 30.0)
         save = self.page.locator("ytcp-button#save, #save").first
         while time.monotonic() < deadline:
-            self._ensure_open("збереження обкладинки")
+            self._ensure_open("збереження сторінки")
             try:
                 if save.count() and save.is_visible() and not save.is_disabled():
                     save.click()
@@ -1430,6 +1453,34 @@ class BrowserPublisher:
             )
         except Exception as exc:  # noqa: BLE001 — одна задача не має валити решту
             return self._fail(job, f"браузер: {exc}")
+
+    def update_description(self, job: "Job") -> bool:
+        """Оновлює опис уже завантаженого відео через Studio UI (spec 018)."""
+        from audiotube.metadata import load_meta
+
+        if not job.video_id:
+            self.log(f"[{job.id}] немає video_id — відео ще не на YouTube")
+            return False
+        try:
+            meta = load_meta(job.audio)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[{job.id}] ПОМИЛКА метадані: {exc}")
+            return False
+        if not meta.youtube_description(self.cfg.description.footer).strip():
+            self.log(f"[{job.id}] немає опису й глав — спершу audiotube backfill")
+            return False
+        try:
+            driver = self._get_driver()
+            channel = driver.sign_in(interactive=True)
+            self.log(f"[{job.id}] канал: {channel}")
+            if not driver.update_description(job.video_id, meta):
+                self.log(f"[{job.id}] ПОМИЛКА браузер: Studio не підтвердила зміну опису")
+                return False
+            self.log(f"[{job.id}] опис оновлено в Studio: {job.url}")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[{job.id}] ПОМИЛКА браузер: {exc}")
+            return False
 
     def _fail(self, job: "Job", message: str) -> "Job":
         if self._dry_run:

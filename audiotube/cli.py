@@ -8,6 +8,8 @@
     audiotube transcribe [id ...]      транскрипція -> transcript.json + subtitles.srt
     audiotube subtitles [id ...]       перебудувати subtitles.srt з транскрипту (без Whisper)
     audiotube describe [id ...]        LLM-генерація назви/опису/тегів/глав/плейлиста
+    audiotube backfill [id ...]        догенерувати описи й таймкоди готових відео
+    audiotube youtube-descriptions     оновити опис і таймкоди на YouTube
     audiotube render [id ...]          відрендерити відео й обкладинку
     audiotube auth                     авторизація YouTube (один раз)
     audiotube upload [id ...]          завантажити на YouTube + субтитри + плейлист
@@ -223,6 +225,163 @@ def cmd_describe(args) -> int:
     for job in jobs:
         job = pipe.describe(job, force=args.force)
         failed += bool(job.error)
+    return 1 if failed else 0
+
+
+def cmd_backfill(args) -> int:
+    """Spec 018: доповнити опис і глави у вже зроблених відео (без Whisper)."""
+    from audiotube.metadata import MetadataError, load_meta
+    from audiotube.transcribe import TRANSCRIPT_NAME
+
+    pipe = Pipeline(_cfg(args))
+    jobs = pipe.select(args.ids, STATUSES) if args.ids else pipe.db.list(
+        ("rendered", "uploaded", "done")
+    )
+    candidates = []
+    failed = 0
+    for job in jobs:
+        try:
+            meta = load_meta(job.audio)
+        except MetadataError as e:
+            print(f"[{job.id}] ПОМИЛКА {e}")
+            failed += 1
+            continue
+        if meta.description.strip() and meta.chapters and not args.force:
+            continue
+        candidates.append((job, meta))
+
+    if args.limit:
+        candidates = candidates[: args.limit]
+    if not candidates:
+        print("усі вибрані відео вже мають опис і таймкоди")
+        return 1 if failed else 0
+
+    if args.dry_run:
+        for job, meta in candidates:
+            missing = []
+            if not meta.description.strip():
+                missing.append("опис")
+            if not meta.chapters:
+                missing.append("глави")
+            transcript = (
+                job.transcript
+                if job.transcript and job.transcript.exists()
+                else (pipe.cfg.workspace / job.slug / TRANSCRIPT_NAME)
+            )
+            note = "" if transcript.exists() else " (немає транскрипту — буде пропущено)"
+            print(f"[{job.id}] {job.status}: додати {', '.join(missing) or '—'}{note}")
+        print(f"[dry-run] задач: {len(candidates)}, нічого не згенеровано")
+        return 1 if failed else 0
+
+    for job, _meta in candidates:
+        transcript = (
+            job.transcript
+            if job.transcript and job.transcript.exists()
+            else (pipe.cfg.workspace / job.slug / TRANSCRIPT_NAME)
+        )
+        if not transcript.exists():
+            print(
+                f"[{job.id}] немає транскрипту — пропускаю "
+                f"(спершу: audiotube transcribe {job.id})"
+            )
+            failed += 1
+            continue
+        job = pipe.describe(job, force=args.force)
+        failed += bool(job.error)
+
+    print(f"backfill: задач {len(candidates)}, помилок {failed}")
+    return 1 if failed else 0
+
+
+def cmd_youtube_descriptions(args) -> int:
+    """Spec 018: оновити опис і таймкоди вже завантажених відео."""
+    from audiotube.metadata import MetadataError, load_meta
+    from audiotube.youtube import Publisher, QuotaExceeded, build_service
+
+    cfg = _cfg(args)
+    pipe = Pipeline(cfg)
+    jobs = pipe.select(args.ids, STATUSES) if args.ids else [
+        job for job in pipe.db.list() if job.video_id
+    ]
+    selected, failed = [], 0
+    for job in jobs:
+        if not job.video_id:
+            print(f"[{job.id}] відео ще не завантажено на YouTube (спершу upload)")
+            failed += 1
+            continue
+        try:
+            meta = load_meta(job.audio)
+        except MetadataError as e:
+            print(f"[{job.id}] ПОМИЛКА {e}")
+            failed += 1
+            continue
+        if not (meta.description.strip() or meta.chapters):
+            print(f"[{job.id}] немає опису й глав — спершу: audiotube backfill {job.id}")
+            failed += 1
+            continue
+        selected.append((job, meta))
+
+    if args.limit:
+        selected = selected[: args.limit]
+    if not selected:
+        print("немає відео на YouTube для оновлення опису")
+        return 1 if failed else 0
+
+    if args.dry_run:
+        for job, meta in selected:
+            target = meta.youtube_description(cfg.description.footer)
+            print(
+                f"[{job.id}] {job.url}: опис {len(target)} симв., "
+                f"глав {len(meta.chapters)} (dry-run, без запитів)"
+            )
+        print(f"[dry-run] відео: {len(selected)}, нічого не змінено")
+        return 1 if failed else 0
+
+    if args.browser:
+        from audiotube.browser_publish import BrowserPublisher
+
+        pub = BrowserPublisher(pipe)
+        updated = 0
+        try:
+            for job, _meta in selected:
+                if pub.update_description(job):
+                    updated += 1
+                else:
+                    failed += 1
+        finally:
+            pub.close(keep_open=args.keep_open or cfg.youtube.browser.keep_open)
+        print(f"описи через браузер: оновлено {updated}, помилок {failed}")
+        return 1 if failed else 0
+
+    pub = Publisher(build_service(cfg, interactive=False), cfg, pipe.quota)
+    updated = unchanged = 0
+    for job, meta in selected:
+        try:
+            result = pub.update_description(
+                job.video_id,
+                meta.youtube_description(cfg.description.footer),
+                meta.chapters_block(),
+                force=args.force,
+            )
+        except QuotaExceeded as e:
+            print(f"! {e}")
+            failed += 1
+            break
+        except Exception as e:  # noqa: BLE001 — одна задача не зупиняє решту
+            print(f"[{job.id}] ПОМИЛКА YouTube: {e}")
+            failed += 1
+            continue
+        if result == "updated":
+            updated += 1
+            print(f"[{job.id}] опис оновлено: {job.url}")
+        else:
+            unchanged += 1
+            print(f"[{job.id}] опис без змін (актуальний або вже має таймкоди): {job.url}")
+
+    print(
+        f"квота сьогодні: {pipe.quota.used()} / {pipe.quota.daily_limit}; "
+        f"оновлено {updated}, без змін {unchanged}, помилок {failed}"
+    )
     return 1 if failed else 0
 
 
@@ -755,6 +914,26 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("ids", nargs="*", type=int)
     s.add_argument("--force", action="store_true", help="перегенерувати наявні метадані")
     s.set_defaults(func=cmd_describe)
+
+    s = sub.add_parser("backfill", help="догенерувати описи й таймкоди для готових відео")
+    s.add_argument("ids", nargs="*", type=int)
+    s.add_argument("--force", action="store_true", help="перегенерувати навіть повні метадані")
+    s.add_argument("--limit", type=_positive_int, metavar="N", help="щонайбільше N задач за запуск")
+    s.add_argument("--dry-run", action="store_true", help="лише показати план, без LLM")
+    s.set_defaults(func=cmd_backfill)
+
+    s = sub.add_parser(
+        "youtube-descriptions", help="оновити опис і таймкоди вже завантажених відео"
+    )
+    s.add_argument("ids", nargs="*", type=int)
+    s.add_argument("--force", action="store_true", help="замінити наявний опис на YouTube")
+    s.add_argument("--limit", type=_positive_int, metavar="N", help="щонайбільше N відео за запуск")
+    s.add_argument("--dry-run", action="store_true", help="лише показати план, без запитів")
+    s.add_argument(
+        "--browser", action="store_true", help="через UI YouTube Studio, без Data API і квоти"
+    )
+    s.add_argument("--keep-open", action="store_true", help="не закривати Chrome після роботи")
+    s.set_defaults(func=cmd_youtube_descriptions)
 
     s = sub.add_parser("render", help="відрендерити відео")
     s.add_argument("ids", nargs="*", type=int)
