@@ -66,6 +66,7 @@ class SyncReport:
     restored: int = 0  # були missing і знову з'явилися
     changed: int = 0  # --force: той самий id, інший вміст (версії ще не підтримуються)
     deleted: int = 0  # локальне аудіо свідомо видалено — не качаємо (spec 014)
+    recovered: int = 0  # --restore-deleted: видалені аудіо повернуто (spec 020)
     errors: list[str] = field(default_factory=list)
     items: list[SyncItem] = field(default_factory=list)
 
@@ -131,9 +132,16 @@ class SyncService:
         notebook: str | None = None,
         limit: int | None = None,
         force: bool = False,
+        restore_deleted: bool = False,
     ) -> SyncReport:
         return asyncio.run(
-            self._run(dry_run=dry_run, notebook=notebook, limit=limit, force=force)
+            self._run(
+                dry_run=dry_run,
+                notebook=notebook,
+                limit=limit,
+                force=force,
+                restore_deleted=restore_deleted,
+            )
         )
 
     async def _run(
@@ -143,6 +151,7 @@ class SyncService:
         notebook: str | None,
         limit: int | None,
         force: bool,
+        restore_deleted: bool,
     ) -> SyncReport:
         report = SyncReport()
         # dry-run показує весь план, а не обрізається запобіжником max_per_run
@@ -189,7 +198,8 @@ class SyncService:
                         break
                     title = clean_title(art, nb)
                     await self._one(
-                        api, nb, art, title, folder, report, dry_run=dry_run, force=force
+                        api, nb, art, title, folder, report,
+                        dry_run=dry_run, force=force, restore_deleted=restore_deleted,
                     )
                     if report.total_new >= cap:
                         stop = True
@@ -210,6 +220,7 @@ class SyncService:
         *,
         dry_run: bool,
         force: bool,
+        restore_deleted: bool,
     ) -> None:
         row = self.db.artifact(art.id)
         existing = Path(row["path"]) if row and row["path"] else None
@@ -221,7 +232,8 @@ class SyncService:
             )
             return
 
-        if row and row["audio_deleted"]:
+        restoring = bool(row and row["audio_deleted"] and restore_deleted)
+        if row and row["audio_deleted"] and not restore_deleted:
             # spec 014: аудіо прибрали з диска свідомо; історія в БД лишається,
             # тому навіть --force і repair_missing не мають його качати.
             report.deleted += 1
@@ -229,6 +241,21 @@ class SyncService:
                 SyncItem(
                     "deleted", nb.title, title, existing, art.id,
                     "аудіо видалено локально — не качаємо повторно",
+                )
+            )
+            return
+
+        if restoring and existing and existing.exists():
+            # spec 020: файл уже повернули вручну — достатньо зняти прапорець
+            if not dry_run:
+                self.db.set_artifact_audio_deleted(art.id, deleted=False)
+            report.recovered += 1
+            report.skipped += 1
+            report.items.append(
+                SyncItem(
+                    "restore", nb.title, title, existing, art.id,
+                    "файл уже є, прапорець видалення знято"
+                    if not dry_run else "буде знято прапорець видалення",
                 )
             )
             return
@@ -242,7 +269,11 @@ class SyncService:
             return
 
         action = "repair" if existing else "download"
-        if existing and not existing.exists() and not self.cfg.notebooklm.repair_missing:
+        if (
+            existing and not existing.exists()
+            and not self.cfg.notebooklm.repair_missing
+            and not restoring
+        ):
             report.skipped += 1
             report.items.append(
                 SyncItem("skip", nb.title, title, existing, art.id, "файл зник, repair вимкнено")
@@ -258,8 +289,14 @@ class SyncService:
 
         if dry_run:
             report.planned += 1
+            if restoring:
+                report.recovered += 1
             report.items.append(
-                SyncItem("plan", nb.title, title, dest, art.id, f"буде завантажено ({action})")
+                SyncItem(
+                    "plan", nb.title, title, dest, art.id,
+                    f"буде завантажено ({action})"
+                    + (" — відновлення видаленого" if restoring else ""),
+                )
             )
             return
 
@@ -291,7 +328,14 @@ class SyncService:
         self._write_sidecar(dest, nb, art, title, self.cfg.youtube.default_privacy)
 
         report.downloaded += 1
-        report.items.append(SyncItem(action, nb.title, title, dest, art.id, ""))
+        if restoring:
+            report.recovered += 1
+        report.items.append(
+            SyncItem(
+                action, nb.title, title, dest, art.id,
+                "відновлено після видалення" if restoring else "",
+            )
+        )
         self.log(f"[{nb.title}] {title} -> {dest.name}")
 
         delay = self.cfg.notebooklm.delay_seconds

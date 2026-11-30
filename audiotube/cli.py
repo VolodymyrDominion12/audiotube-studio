@@ -98,6 +98,7 @@ def cmd_sync(args) -> int:
             notebook=args.notebook,
             limit=args.limit,
             force=args.force,
+            restore_deleted=args.restore_deleted,
         )
     except NotebookLMError as e:
         print(f"NotebookLM: {e}", file=sys.stderr)
@@ -107,11 +108,12 @@ def cmd_sync(args) -> int:
 
     marks = {
         "plan": "~", "download": "+", "repair": "+", "missing": "-", "restored": "↺",
-        "changed": "?", "deleted": "×",
+        "restore": "↺", "changed": "?", "deleted": "×",
     }
     notes = {
         "missing": "  (зник із NotebookLM; локальний файл лишається)",
         "restored": "  (знову є в NotebookLM)",
+        "restore": "  (файл уже є; прапорець видалення знято)",
         "changed": "  (вміст змінився в NotebookLM; локальний файл не змінено)",
         "deleted": "  (аудіо видалено локально — не качаємо повторно; spec 014)",
     }
@@ -134,6 +136,7 @@ def cmd_sync(args) -> int:
             ("повернулося", report.restored),
             ("змінилося", report.changed),
             ("видалено локально", report.deleted),
+            ("відновлено видалених", report.recovered),
         )
         if n
     ]
@@ -912,6 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--notebook", help="id, назва або частина назви ноутбука")
     s.add_argument("--limit", type=int, help="не більше N нових файлів за запуск")
     s.add_argument("--force", action="store_true", help="перекачати навіть наявні файли")
+    s.add_argument(
+        "--restore-deleted", "--with-deleted",
+        dest="restore_deleted", action="store_true",
+        help="докачати аудіо, які були видалені після публікації (для описів)",
+    )
     s.set_defaults(func=cmd_sync)
 
     s = sub.add_parser("import", help="додати вже завантажені вручну аудіо")

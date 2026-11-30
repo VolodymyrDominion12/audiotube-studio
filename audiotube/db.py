@@ -328,6 +328,14 @@ class Database:
         self.conn.commit()
         return cur.rowcount
 
+    def set_artifact_audio_deleted(self, artifact_id: str, *, deleted: bool = True) -> None:
+        """Знімає/ставить прапорець видалення для одного артефакту (spec 020)."""
+        self.conn.execute(
+            "UPDATE artifacts SET audio_deleted=? WHERE id=?",
+            (1 if deleted else 0, artifact_id),
+        )
+        self.conn.commit()
+
     def audio_deleted_job_ids(self) -> set[int]:
         """Id задач, чиє аудіо свідомо видалене (spec 014)."""
         rows = self.conn.execute(

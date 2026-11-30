@@ -89,6 +89,38 @@ class SyncTestCase(unittest.TestCase):
 
 
 class SyncTests(SyncTestCase):
+    def test_parser_restore_deleted(self):
+        """SYNC-RESTORE-AC7: --restore-deleted і --with-deleted доступні в CLI."""
+        from audiotube.cli import build_parser
+
+        args = build_parser().parse_args(["sync", "--restore-deleted"])
+        self.assertTrue(args.restore_deleted)
+        args = build_parser().parse_args(["sync", "--with-deleted"])
+        self.assertTrue(args.restore_deleted)
+
+    def test_restore_deleted_limit(self):
+        """SYNC-RESTORE-AC5: --limit 2 відновлює лише два видалені аудіо з трьох."""
+        arts = [artifact(f"a{i}", f"Тема {i}", day=i + 1) for i in range(3)]
+        self.adapter = FakeAdapter([self.nb], {self.nb.id: arts})
+        self.service().run()
+        paths = []
+        for art in arts:
+            row = self.db.artifact(art.id)
+            paths.append(Path(row["path"]))
+            Path(row["path"]).unlink()
+            self.db.set_artifact_audio_deleted(art.id, deleted=True)
+
+        report = SyncService(
+            self.cfg, db=self.db, adapter=self.adapter, log=lambda _m: None
+        ).run(restore_deleted=True, limit=2)
+
+        self.assertEqual(report.recovered, 2)
+        self.assertEqual(report.downloaded, 2)
+        existing = [self.db.artifact(art.id)["audio_deleted"] for art in arts]
+        self.assertEqual(existing.count(1), 1)
+        self.assertEqual(existing.count(0), 2)
+        self.assertEqual(sum(1 for path in paths if path.exists()), 2)
+
     def test_downloads_and_registers(self):
         report = self.service().run()
         self.assertEqual(report.downloaded, 1)

@@ -174,6 +174,88 @@ class FileCleanupTests(unittest.TestCase):
         self.assertFalse(self.audio.exists())
         self.assertIn("видалено локально", data["message"])
 
+    def test_sync_restore_deleted_downloads(self):
+        """SYNC-RESTORE-AC1: --restore-deleted качає видалене аудіо й знімає прапорець."""
+        self.action("delete_audio")
+        downloads = len(self.adapter.downloads)
+        job_before = self.db.get(self.job_id)
+
+        report = SyncService(
+            self.cfg, db=self.db, adapter=self.adapter, log=lambda _m: None
+        ).run(restore_deleted=True)
+
+        self.assertEqual(report.recovered, 1)
+        self.assertEqual(report.downloaded, 1)
+        self.assertEqual(len(self.adapter.downloads), downloads + 1)
+        self.assertTrue(self.audio.exists())
+        self.assertEqual(self.db.artifact("a1")["audio_deleted"], 0)
+        self.assertTrue(self.sidecar.exists())
+        job = self.db.get(self.job_id)
+        self.assertEqual(job.video_id, "VID1")
+        self.assertEqual(job.status, job_before.status)
+
+    def test_sync_restore_deleted_ignores_repair_missing_off(self):
+        """SYNC-RESTORE-AC1: явний --restore-deleted працює навіть із repair_missing=false."""
+        self.cfg.notebooklm.repair_missing = False
+        self.action("delete_audio")
+
+        report = SyncService(
+            self.cfg, db=self.db, adapter=self.adapter, log=lambda _m: None
+        ).run(restore_deleted=True)
+
+        self.assertEqual(report.downloaded, 1)
+        self.assertEqual(report.recovered, 1)
+        self.assertTrue(self.audio.exists())
+
+    def test_sync_restore_deleted_dry_run(self):
+        """SYNC-RESTORE-AC2: dry-run показує план, але не качає й не знімає прапорець."""
+        self.action("delete_audio")
+        downloads = len(self.adapter.downloads)
+
+        report = SyncService(
+            self.cfg, db=self.db, adapter=self.adapter, log=lambda _m: None
+        ).run(dry_run=True, restore_deleted=True)
+
+        self.assertEqual(report.planned, 1)
+        self.assertEqual(report.recovered, 1)
+        self.assertEqual(report.downloaded, 0)
+        self.assertEqual(len(self.adapter.downloads), downloads)
+        self.assertFalse(self.audio.exists())
+        self.assertEqual(self.db.artifact("a1")["audio_deleted"], 1)
+
+    def test_sync_restore_deleted_existing_file_clears_flag(self):
+        """SYNC-RESTORE-AC3: якщо файл уже на диску, повторно не качаємо — лише знімаємо прапорець."""
+        self.action("delete_audio")
+        self.audio.write_bytes(b"old-audio")
+        downloads = len(self.adapter.downloads)
+
+        report = SyncService(
+            self.cfg, db=self.db, adapter=self.adapter, log=lambda _m: None
+        ).run(restore_deleted=True)
+
+        self.assertEqual(report.recovered, 1)
+        self.assertEqual(report.downloaded, 0)
+        self.assertEqual(len(self.adapter.downloads), downloads)
+        self.assertEqual(self.audio.read_bytes(), b"old-audio")
+        self.assertEqual(self.db.artifact("a1")["audio_deleted"], 0)
+
+    def test_restored_audio_is_visible_to_transcribe_missing(self):
+        """SYNC-RESTORE-AC6: після відновлення transcribe --missing бачить задачу."""
+        self.action("delete_audio")
+        self.transcript.unlink()
+        self.subtitles.unlink()
+        self.db.update(self.job_id, transcript=None, subtitles=None)
+        SyncService(
+            self.cfg, db=self.db, adapter=self.adapter, log=lambda _m: None
+        ).run(restore_deleted=True)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = main(["--root", str(self.tmp), "transcribe", "--missing", "--dry-run"])
+
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn(f"[{self.job_id}] uploaded: транскрипт буде створено", out.getvalue())
+
     def test_force_skips_deleted_audio(self):
         """FILE-AC2: --force теж не чіпає свідомо видалене аудіо."""
         self.action("delete_audio")

@@ -1,6 +1,6 @@
 # 001 · Синхронізація NotebookLM («Бібліотекар»)
 
-**Статус:** implemented (as-built) · **Версія:** 1.0 · **Дата:** 2026-11-21
+**Статус:** implemented (as-built) · **Версія:** 1.1 · **Дата:** 2026-11-30
 **Модулі:** `audiotube/notebooklm.py`, `audiotube/sync.py`, `audiotube/db.py`, `audiotube/cli.py`
 **Детальний дизайн:** [docs/05_NOTEBOOKLM_PLAN.md](../../docs/05_NOTEBOOKLM_PLAN.md), розд. 4
 
@@ -52,7 +52,7 @@
 
 ## 6. Інтерфейси
 
-- CLI: `audiotube sync [--dry-run] [--notebook Q] [--limit N] [--force]`, `audiotube import`.
+- CLI: `audiotube sync [--dry-run] [--notebook Q] [--limit N] [--force] [--restore-deleted]`, `audiotube import`.
 - Конфіг: секція `notebooklm:` (`enabled`, `profile`, `home`, `include_shared`, `delay_seconds`,
   `max_per_run`, `repair_missing`, `filename_max_len`).
 - БД: `notebooks(id, title, slug, url, …)`, `artifacts(id, notebook_id, path, sha256, bytes, duration, state, job_id, …)`.
@@ -75,6 +75,9 @@
 | SYNC-AC12 | **Given** прострочена сесія **Then** exit 2 | `test_sync.py::test_auth_error_exits_2` |
 | SYNC-AC13 | **Given** файли в підпапках inbox **When** `scan` **Then** задачі створені | `test_sync.py::test_scan_sees_notebook_subfolders` |
 | SYNC-AC14 | **When** `import` двічі **Then** другий раз — пропуск | `test_sync.py::test_import_copies_audio_and_skips_duplicates` |
+
+> **v1.1 (2026-11-30):** `sync --restore-deleted` повертає аудіо, видалені після публікації
+> (spec 020); без прапорця поведінка не змінилася.
 
 ## 8. Відповідність конституції
 
