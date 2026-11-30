@@ -187,10 +187,36 @@ def cmd_scan(args) -> int:
 def cmd_transcribe(args) -> int:
     pipe = Pipeline(_cfg(args))
     pipe.scan()
-    jobs = pipe.select(args.ids, ("new", "transcribed", "described", "rendered"))
+
+    if args.ids:
+        jobs = pipe.select(args.ids, STATUSES)
+    elif args.missing:
+        # spec 019: усі задачі без transcript.json, включно з uploaded/done
+        deleted = pipe.db.audio_deleted_job_ids()
+        without = [job for job in pipe.db.list() if not _has_transcript(pipe, job)]
+        for job in without:
+            if job.id in deleted:
+                print(f"[{job.id}] без транскрипту, але аудіо видалено — пропускаю")
+            elif not job.audio.is_file():
+                print(f"[{job.id}] без транскрипту, але немає аудіо — пропускаю")
+        jobs = [
+            job for job in without
+            if job.id not in deleted and job.audio.is_file()
+        ]
+    else:
+        jobs = pipe.select(None, ("new", "transcribed", "described", "rendered"))
+
+    if args.limit:
+        jobs = jobs[: args.limit]
     if not jobs:
         print("немає задач для транскрипції")
         return 0
+    if args.dry_run:
+        for job in jobs:
+            print(f"[{job.id}] {job.status}: транскрипт буде створено")
+        print(f"[dry-run] задач: {len(jobs)}, нічого не змінено")
+        return 0
+
     failed = 0
     for job in jobs:
         job = pipe.transcribe(job, force=args.force)
@@ -537,8 +563,9 @@ def cmd_publish(args) -> int:
 def _has_transcript(pipe: Pipeline, job) -> bool:
     from audiotube.transcribe import TRANSCRIPT_NAME
 
-    path = job.transcript or (pipe.cfg.workspace / job.slug / TRANSCRIPT_NAME)
-    return path.exists()
+    # path у БД міг застаріти; перевіряємо і типове місце у workspace
+    candidates = [job.transcript, pipe.cfg.workspace / job.slug / TRANSCRIPT_NAME]
+    return any(path is not None and path.exists() for path in candidates)
 
 
 def _has_video(job) -> bool:
@@ -902,6 +929,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("transcribe", help="транскрипція аудіо -> текст + субтитри")
     s.add_argument("ids", nargs="*", type=int)
     s.add_argument("--force", action="store_true", help="перезаписати наявний транскрипт")
+    s.add_argument(
+        "--missing", action="store_true",
+        help="усі задачі без транскрипту, включно з uploaded/done",
+    )
+    s.add_argument("--limit", type=_positive_int, metavar="N", help="щонайбільше N задач за запуск")
+    s.add_argument("--dry-run", action="store_true", help="лише показати план, без Whisper")
     s.set_defaults(func=cmd_transcribe)
 
     s = sub.add_parser("subtitles", help="перебудувати subtitles.srt з транскрипту за правилами spec 009")

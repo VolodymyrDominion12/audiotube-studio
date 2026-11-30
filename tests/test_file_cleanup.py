@@ -44,6 +44,19 @@ class FileCleanupTests(unittest.TestCase):
         self.job_id = self.row["job_id"]
         self.job = self.db.get(self.job_id)
         self.sidecar = self.audio.with_suffix(".yaml")
+        self.workspace = self.cfg.workspace / self.job.slug
+        self.transcript = self.workspace / "transcript.json"
+        self.subtitles = self.workspace / "subtitles.srt"
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.transcript.write_text(
+            '{"language": "uk", "duration": 8, "segments": []}', encoding="utf-8"
+        )
+        self.subtitles.write_text(
+            "1\n00:00:00,000 --> 00:00:02,000\nТест\n", encoding="utf-8"
+        )
+        self.db.update(
+            self.job_id, transcript=self.transcript, subtitles=self.subtitles
+        )
 
         self.video = self.cfg.output / f"{self.job.slug}.mp4"
         self.preview = self.cfg.output / f"{self.job.slug}_preview.mp4"
@@ -122,6 +135,32 @@ class FileCleanupTests(unittest.TestCase):
 
         self.assertFalse(data["job"]["audio_exists"])
         self.assertTrue(data["job"]["audio_deleted"])
+
+    def test_delete_audio_keeps_transcript(self):
+        """TR-AC7: видалення аудіо не чіпає transcript.json, subtitles.srt і YAML."""
+        data = self.action("delete_audio")
+
+        self.assertFalse(self.audio.exists())
+        self.assertTrue(self.transcript.exists())
+        self.assertTrue(self.subtitles.exists())
+        self.assertTrue(self.sidecar.exists())
+        job = self.db.get(self.job_id)
+        self.assertEqual(job.transcript, self.transcript)
+        self.assertEqual(job.subtitles, self.subtitles)
+        self.assertTrue(any("транскрипт" in line.lower() for line in data["log"]))
+
+    def test_delete_video_keeps_transcript(self):
+        """TR-AC8: видалення відео не чіпає transcript.json, subtitles.srt і YAML."""
+        data = self.action("delete_video")
+
+        self.assertFalse(self.video.exists())
+        self.assertTrue(self.transcript.exists())
+        self.assertTrue(self.subtitles.exists())
+        self.assertTrue(self.sidecar.exists())
+        job = self.db.get(self.job_id)
+        self.assertEqual(job.transcript, self.transcript)
+        self.assertEqual(job.subtitles, self.subtitles)
+        self.assertTrue(any("транскрипт" in line.lower() for line in data["log"]))
 
     def test_sync_does_not_redownload_deleted_audio(self):
         """FILE-AC2: після видалення sync не качає аудіо повторно."""

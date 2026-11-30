@@ -72,6 +72,43 @@ class WebUITests(unittest.TestCase):
         self.assertEqual(state["quota"]["used"], 0)
         self.assertIn("llm", state["config"])
 
+    def test_page_has_generate_description_button(self):
+        """TR-AC9: на картці є зрозуміла кнопка «Згенерувати опис»."""
+        status, body, _ = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("Згенерувати опис", body.decode("utf-8"))
+
+    def test_describe_action_uses_transcript_without_audio(self):
+        """TR-AC10: describe працює з наявного транскрипту навіть без аудіо."""
+        from audiotube.planner import ContentPlan
+        from audiotube.transcript import Segment, Transcript
+
+        self.request("/api/scan", method="POST", data={})
+        job = self.state()["jobs"][0]
+        transcript = Transcript(
+            language="uk", duration=8.0,
+            segments=[Segment(0, 4, "Перший сегмент."), Segment(4, 8, "Другий сегмент.")],
+        )
+        transcript.save(self.tmp / "workspace" / job["slug"] / "transcript.json")
+        (self.tmp / "inbox" / "test.mp3").unlink()
+        job = self.state()["jobs"][0]
+        self.assertFalse(job["audio_exists"])
+        self.assertTrue(job["has_transcript"], "текст у workspace має вмикати кнопку опису")
+
+        plan = ContentPlan(
+            title="Назва від LLM",
+            description="Опис від LLM.",
+            chapters=[{"time": "00:00", "title": "Вступ"}],
+        )
+        with mock.patch("audiotube.pipeline.generate_plan", return_value=plan), \
+                mock.patch("audiotube.pipeline.transcribe_audio") as transcribe:
+            status, body, _ = self.request("/api/jobs/1/describe", method="POST", data={})
+
+        self.assertEqual(status, 200, body)
+        transcribe.assert_not_called()
+        self.assertTrue((self.tmp / "inbox" / "test.yaml").exists())
+        self.assertIn("Опис від LLM", (self.tmp / "inbox" / "test.yaml").read_text(encoding="utf-8"))
+
     def test_scan_and_actions(self):
         status, body, _ = self.request("/api/scan", method="POST", data={})
         self.assertEqual(status, 200)

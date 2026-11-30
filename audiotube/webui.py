@@ -112,7 +112,9 @@ def job_json(cfg: Config, job: Job, *, audio_deleted: bool = False) -> dict:
         "subtitles": _rel(cfg, job.subtitles),
         "captions": bool(job.captions_id),
         "playlist": bool(job.playlist_id),
-        "has_transcript": bool(job.transcript and job.transcript.exists()),
+        "has_transcript": (
+            job.transcript is not None and job.transcript.exists()
+        ) or (cfg.workspace / job.slug / "transcript.json").exists(),
         # spec 014: керування локальними файлами
         "audio_exists": job.audio.is_file(),
         "audio_size": _size(job.audio),
@@ -479,6 +481,7 @@ class WebApp:
             logs.append(f"[{job.id}] видалено аудіо: {', '.join(removed)} ({_human_size(freed)})")
         else:
             logs.append(f"[{job.id}] аудіо вже немає на диску")
+        logs.append(f"[{job.id}] транскрипт і субтитри лишаються у workspace")
         marked = pipe.db.set_audio_deleted(job.id, job.audio, deleted=True)
         if marked:
             logs.append(f"[{job.id}] синк не качатиме його повторно (позначено артефактів: {marked})")
@@ -523,6 +526,7 @@ class WebApp:
             logs.append(f"[{job.id}] видалено відео: {', '.join(removed)} ({_human_size(freed)})")
         else:
             logs.append(f"[{job.id}] відео на диску вже немає")
+        logs.append(f"[{job.id}] транскрипт і субтитри лишаються у workspace")
         if job.video_id:
             logs.append(f"[{job.id}] на YouTube лишається: {job.url}")
         else:
@@ -1498,6 +1502,9 @@ function jobCard(j, showGroup = false) {
     ${j.video_exists ? `<button class="ghost danger" onclick="deleteVideo(${j.id})">Видалити відео</button>` : ""}
   </div>`;
   const noAudio = j.audio_exists ? "" : `disabled title="немає аудіо — відновіть його"`;
+  const describeButton = (!j.audio_exists && !j.has_transcript)
+    ? `<button disabled title="немає ні аудіо, ні транскрипту — відновіть аудіо">Згенерувати опис</button>`
+    : `<button title="створить транскрипт, якщо його немає, і згенерує опис, глави та метадані" onclick="act(${j.id},'describe')">Згенерувати опис</button>`;
   return `<div class="job">
     <div class="top">${badge}<span class="title">${esc(j.title)}</span>
       <span class="hint">${fmtDur(j.duration)}</span></div>
@@ -1507,7 +1514,7 @@ function jobCard(j, showGroup = false) {
     ${files}
     <div class="actions">
       <button ${noAudio} onclick="act(${j.id},'transcribe')">Транскрипт</button>
-      <button onclick="act(${j.id},'describe')">Метадані LLM</button>
+      ${describeButton}
       <button class="ghost" onclick="editMeta(${j.id})">Редагувати</button>
       <button class="ghost" ${noAudio} onclick="act(${j.id},'preview')">Прев'ю 20с</button>
       <button ${noAudio} onclick="act(${j.id},'render',${j.video_exists ? "false" : "true"})">Рендер</button>
@@ -1607,7 +1614,7 @@ async function afterChange() {
 }
 async function act(id, action, force = false) {
   setBusy(true, action === "render" ? "рендер… це може тривати кілька хвилин"
-              : action === "describe" ? "LLM генерує метадані…"
+              : action === "describe" ? "транскрипт → LLM генерує опис…"
               : action === "upload" ? "завантаження на YouTube…"
               : action === "delete_audio" ? "видаляю аудіо…"
               : action === "delete_video" ? "видаляю відео…"
@@ -1623,13 +1630,13 @@ async function act(id, action, force = false) {
   }
 }
 async function deleteAudio(id) {
-  if (!confirm("Видалити аудіофайл? Задача, метадані й відео на YouTube лишаться. " +
+  if (!confirm("Видалити аудіофайл? Задача, метадані, транскрипт, субтитри й відео на YouTube лишаться. " +
                "Синк не качатиме це аудіо повторно; можна відновити кнопкою «Відновити аудіо».")) return;
   await act(id, "delete_audio");
 }
 async function deleteVideo(id) {
   if (!confirm("Видалити локальні mp4 (відео і прев'ю)? Якщо відео вже на YouTube, воно там лишиться; " +
-               "файл можна відрендерити знову.")) return;
+               "транскрипт і субтитри теж лишаться, файл можна відрендерити знову.")) return;
   await act(id, "delete_video");
 }
 async function restoreAudio(id) { await act(id, "restore_audio"); }

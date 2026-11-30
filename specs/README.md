@@ -58,6 +58,7 @@ draft → approved → in-progress → implemented
 | 016 | [Публікація через справжній браузер](016-browser-publish/spec.md) | implemented | `browser_publish.py`, `cli.py`, `webui.py` |
 | 017 | [Головна сторінка: групи ноутбуків, ліниві задачі, синк ноутбука](017-webui-notebook-groups/spec.md) | implemented | `webui.py`, `db.py` |
 | 018 | [Описи й таймкоди для готових відео](018-descriptions-backfill/spec.md) | implemented | `metadata.py`, `pipeline.py`, `youtube.py`, `browser_publish.py`, `cli.py` |
+| 019 | [Транскрипт для наявних відео й кнопка опису](019-transcript-missing-ui-description/spec.md) | implemented | `cli.py`, `pipeline.py`, `webui.py` |
 
 Спеки 001–004 написані **після** коду (reverse-engineered): вони фіксують поточну поведінку
 як контракт, щоб подальші зміни не ламали її непомітно.

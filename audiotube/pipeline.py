@@ -117,17 +117,6 @@ class Pipeline:
     # --- метадані ----------------------------------------------------------
     def describe(self, job: Job, force: bool = False) -> Job:
         workdir = self.cfg.workspace / job.slug
-        transcript_path = job.transcript if job.transcript and job.transcript.exists() else (
-            workdir / TRANSCRIPT_NAME
-        )
-        if not transcript_path.exists():
-            if job.status in ("new", "transcribed"):
-                self.log(f"[{job.id}] спершу транскрипція…")
-                job = self.transcribe(job)
-                transcript_path = job.transcript or (workdir / TRANSCRIPT_NAME)
-            if not transcript_path.exists():
-                return self._fail(job, f"немає транскрипту: {transcript_path} (спершу transcribe)")
-
         side = sidecar_path(job.audio)
         existing = None
         if side.exists():
@@ -138,6 +127,7 @@ class Pipeline:
             # spec 018: YAML від sync — це заготовка, а не готові метадані
             complete = bool(existing.description.strip() and existing.chapters)
             if complete and not force:
+                # spec 019: повний sidecar не потребує транскрипту для перевірки
                 self.log(f"[{job.id}] метадані вже є ({side.name}); перегенерувати: describe --force")
                 return self.db.update(
                     job.id,
@@ -146,6 +136,22 @@ class Pipeline:
                 )
             if not complete:
                 self.log(f"[{job.id}] sidecar неповний — доповнюю опис і глави через LLM")
+
+        transcript_path = job.transcript if job.transcript and job.transcript.exists() else (
+            workdir / TRANSCRIPT_NAME
+        )
+        if not transcript_path.exists():
+            # spec 019: для будь-якого статусу, якщо є аудіо, робимо транскрипт
+            if job.audio.exists():
+                self.log(f"[{job.id}] спершу транскрипція…")
+                job = self.transcribe(job)
+                if job.error:
+                    return job
+                transcript_path = job.transcript if job.transcript and job.transcript.exists() else (
+                    workdir / TRANSCRIPT_NAME
+                )
+            if not transcript_path.exists():
+                return self._fail(job, f"немає транскрипту: {transcript_path} (спершу transcribe)")
 
         try:
             transcript = Transcript.load(transcript_path)
