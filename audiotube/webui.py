@@ -32,9 +32,13 @@ from audiotube.metadata import MetadataError, VideoMeta, dump_sidecar, load_meta
 from audiotube.notebooklm import Adapter
 from audiotube.pipeline import STATUS_ORDER, Pipeline
 from audiotube.sync import SyncReport, SyncService
+from audiotube.transcribe import SUBTITLES_NAME, TRANSCRIPT_NAME
+from audiotube.transcript import Transcript
 
 MAX_BODY = 1_000_000
 PREVIEW_SECONDS = 20.0
+# spec 021: попап не має тягнути мегабайти тексту в браузер
+DETAILS_TEXT_LIMIT = 200_000
 
 
 class WebError(RuntimeError):
@@ -94,9 +98,40 @@ def _unlink_file(path: Path, base: Path, label: str) -> int:
     return size
 
 
+def _transcript_path(cfg: Config, job: Job) -> Path:
+    """spec 021: шлях із БД, інакше стандартний файл у workspace."""
+    if job.transcript and job.transcript.exists():
+        return job.transcript
+    return cfg.workspace / job.slug / TRANSCRIPT_NAME
+
+
+def _subtitles_path(cfg: Config, job: Job) -> Path:
+    if job.subtitles and job.subtitles.exists():
+        return job.subtitles
+    return cfg.workspace / job.slug / SUBTITLES_NAME
+
+
+def _safe_meta(job: Job) -> tuple[VideoMeta | None, Path, str | None]:
+    """Читає sidecar; відсутній або невалідний YAML не валить сторінку."""
+    side = sidecar_path(job.audio)
+    if not side.exists():
+        return None, side, None
+    try:
+        return load_meta(job.audio), side, None
+    except (MetadataError, OSError) as e:
+        return None, side, str(e)
+
+
+def _clip(text: str, limit: int = DETAILS_TEXT_LIMIT) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
 def job_json(cfg: Config, job: Job, *, audio_deleted: bool = False) -> dict:
     preview = cfg.output / f"{job.slug}_preview.mp4"
     video = job.video
+    meta, _, _ = _safe_meta(job)
     return {
         "id": job.id,
         "slug": job.slug,
@@ -112,9 +147,10 @@ def job_json(cfg: Config, job: Job, *, audio_deleted: bool = False) -> dict:
         "subtitles": _rel(cfg, job.subtitles),
         "captions": bool(job.captions_id),
         "playlist": bool(job.playlist_id),
-        "has_transcript": (
-            job.transcript is not None and job.transcript.exists()
-        ) or (cfg.workspace / job.slug / "transcript.json").exists(),
+        "has_transcript": _transcript_path(cfg, job).exists(),
+        # spec 021: статуси для кнопок-посилань у картці
+        "has_subtitles": _subtitles_path(cfg, job).exists(),
+        "has_description": bool(meta and meta.description.strip()),
         # spec 014: керування локальними файлами
         "audio_exists": job.audio.is_file(),
         "audio_size": _size(job.audio),
@@ -573,6 +609,86 @@ class WebApp:
             finally:
                 pipe.db.close()
 
+    # --- деталі відео для попапа (spec 021) ---------------------------------
+    def job_details(self, job_id: int) -> dict:
+        """JDET-R7: SRT, транскрипт, опис і стан YouTube для однієї задачі."""
+        with Database(self.cfg.db_path) as db:
+            job = db.get(job_id)
+            if job is None:
+                raise NotFound(f"задачу {job_id} не знайдено")
+            deleted = job.id in db.audio_deleted_job_ids()
+
+        meta, side, meta_error = _safe_meta(job)
+        srt_path = _subtitles_path(self.cfg, job)
+        transcript_path = _transcript_path(self.cfg, job)
+
+        srt_text, srt_error, cues = "", None, 0
+        if srt_path.exists():
+            try:
+                srt_text = srt_path.read_text(encoding="utf-8")
+                cues = sum(1 for line in srt_text.splitlines() if "-->" in line)
+            except OSError as e:
+                srt_error = f"{type(e).__name__}: {e}"
+        srt_text, srt_truncated = _clip(srt_text)
+        subtitles = {
+            "exists": srt_path.exists(),
+            "path": _rel(self.cfg, srt_path) or str(srt_path),
+            "cues": cues,
+            "bytes": _size(srt_path),
+            "text": srt_text,
+            "truncated": srt_truncated,
+            "error": srt_error,
+        }
+
+        transcript = {
+            "exists": transcript_path.exists(),
+            "path": _rel(self.cfg, transcript_path) or str(transcript_path),
+            "segments": 0,
+            "language": "",
+            "duration": 0,
+            "text": "",
+            "truncated": False,
+            "error": None,
+        }
+        if transcript_path.exists():
+            try:
+                parsed = Transcript.load(transcript_path)
+                text, truncated = _clip(parsed.text)
+                transcript.update(
+                    segments=len(parsed.segments),
+                    language=parsed.language,
+                    duration=parsed.duration,
+                    text=text,
+                    truncated=truncated,
+                )
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                transcript["error"] = f"{type(e).__name__}: {e}"
+
+        description_text, desc_truncated = _clip(meta.description if meta else "")
+        description = {
+            "exists": bool(meta and meta.description.strip()),
+            "path": _rel(self.cfg, side) or str(side),
+            "title": meta.title if meta else None,
+            "text": description_text.strip(),
+            "truncated": desc_truncated,
+            "chapters": [{"time": c.time, "title": c.title} for c in (meta.chapters if meta else [])],
+            "tags": list(meta.tags) if meta else [],
+            "playlist": meta.playlist if meta else None,
+            "error": meta_error,
+        }
+        return {
+            "ok": True,
+            "job": job_json(self.cfg, job, audio_deleted=deleted),
+            "subtitles": subtitles,
+            "transcript": transcript,
+            "description": description,
+            "youtube": {
+                "url": job.url,
+                "captions": bool(job.captions_id),
+                "captions_id": job.captions_id,
+            },
+        }
+
     # --- ноутбуки (spec 008) -------------------------------------------------
     def notebooks(self) -> dict:
         """WEB-R1: ноутбуки з лічильниками."""
@@ -1021,6 +1137,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.app.browser_snapshot())
             elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "meta":
                 self._json(200, self.app.meta(int(parts[2])))
+            elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "details":
+                self._json(200, self.app.job_details(int(parts[2])))
             elif len(parts) >= 2 and parts[0] == "media":
                 path = self.app.media_path("/".join(parts[1:]))
                 if not path:
@@ -1159,6 +1277,27 @@ HTML = r"""<!doctype html>
   .files .gone { color:var(--warn); }
   .meta-box { display:flex; gap:14px; align-items:flex-start; margin-top:12px; }
   .meta-box img { width:180px; border-radius:8px; border:1px solid var(--line); }
+  .facts { display:flex; gap:7px; flex-wrap:wrap; margin-top:10px; }
+  .fact { font-size:12px; border-radius:99px; padding:4px 10px; background:var(--panel2); color:var(--muted); }
+  .fact.yes { color:var(--ok); border-color:#2f5b49; }
+  .fact.no { color:var(--warn); border-color:#5c4a2b; }
+  .fact:hover { border-color:var(--accent); }
+  .info-body { max-height:62vh; overflow:auto; display:flex; flex-direction:column; gap:12px; }
+  .info-sec { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:rgba(0,0,0,.08); }
+  .info-sec.focus { border-color:var(--accent); }
+  .info-sec h3 { font-size:13.5px; margin:0 0 8px; display:flex; gap:7px; align-items:center; flex-wrap:wrap; }
+  .info-sec .kv { color:var(--muted); font-size:12.5px; display:flex; gap:6px; flex-wrap:wrap; }
+  .info-sec pre { max-height:32vh; overflow:auto; background:#0d1217; border:1px solid var(--line); border-radius:8px;
+                  padding:10px; font:12px/1.5 ui-monospace, monospace; white-space:pre-wrap; word-break:break-word;
+                  margin:8px 0 0; }
+  .info-sec details { margin-top:8px; }
+  .info-sec summary { cursor:pointer; }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .chip { border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--muted); }
+  .state-ok { color:var(--ok); }
+  .state-no { color:var(--warn); }
+  #info-foot { padding-top:14px; border-top:1px solid var(--line); align-items:center; justify-content:flex-start; }
+  #info-foot .hint { margin-right:auto; }
   audio, video { max-width:100%; border-radius:8px; }
   #log { position:fixed; left:0; right:0; bottom:0; max-height:26vh; overflow:auto; background:#0b0f13;
          border-top:1px solid var(--line); font:12px/1.5 ui-monospace, monospace; padding:8px 14px; color:#a9bccd;
@@ -1277,6 +1416,17 @@ HTML = r"""<!doctype html>
   </div>
 </dialog>
 
+<dialog id="info-dlg">
+  <div class="dlg-head">
+    <h2 id="info-title">Інформація про відео</h2>
+    <span class="hint" id="info-sub"></span>
+    <span class="spacer" style="flex:1"></span>
+    <button class="ghost" onclick="document.getElementById('info-dlg').close()">Закрити</button>
+  </div>
+  <div class="dlg-body info-body" id="info-body"></div>
+  <div class="dlg-foot" id="info-foot"></div>
+</dialog>
+
 <script>
 
 const UA = {new:"нове", transcribed:"транскрипт", described:"метадані", rendered:"відрендерено",
@@ -1293,6 +1443,7 @@ let searchSeq = 0;
 let activeRun = null;
 let syncPoll = null;
 let browserPoll = null;
+let detailsSeq = 0;
 
 function setBusy(on, text) {
   busyCount = Math.max(0, busyCount + (on ? 1 : -1));
@@ -1485,7 +1636,7 @@ async function loadGroupJobs(key, {force = false} = {}) {
 function jobCard(j, showGroup = false) {
   const badge = `<span class="badge ${j.status}">${UA[j.status] || j.status}</span>`;
   const yt = j.url ? ` · <a href="${esc(j.url)}" target="_blank" style="color:var(--accent)">${esc(j.url)}</a>` : "";
-  const flags = [j.has_transcript ? "текст" : "", j.subtitles ? "srt" : "", j.captions ? "субтитри YT" : "",
+  const flags = [j.captions ? "субтитри YT" : "",
                  j.playlist ? "плейлист" : ""].filter(Boolean).join(" · ");
   const nb = showGroup && j.notebook_title ? `<span class="nb-tag">${esc(j.notebook_title)}</span>` : "";
   const thumb = j.thumbnail ? `<img src="/media/${encodeURI(j.thumbnail)}" alt="">` : "";
@@ -1504,10 +1655,22 @@ function jobCard(j, showGroup = false) {
     <span class="f">${videoInfo}</span>
     ${j.video_exists ? `<button class="ghost danger" onclick="deleteVideo(${j.id})">Видалити відео</button>` : ""}
   </div>`;
+  const facts = `<div class="facts">
+    <button type="button" class="fact ${j.has_subtitles ? "yes" : "no"}"
+            title="субтитри, SRT і транскрипт цього відео"
+            onclick="openDetails(${j.id},'subtitles')">субтитри: ${j.has_subtitles ? "є" : "немає"}</button>
+    <button type="button" class="fact ${j.has_description ? "yes" : "no"}"
+            title="опис, глави, теги й транскрипт цього відео"
+            onclick="openDetails(${j.id},'description')">опис: ${j.has_description ? "є" : "немає"}</button>
+  </div>`;
   const noAudio = j.audio_exists ? "" : `disabled title="немає аудіо — відновіть його"`;
   const describeButton = (!j.audio_exists && !j.has_transcript)
     ? `<button disabled title="немає ні аудіо, ні транскрипту — відновіть аудіо">Згенерувати опис</button>`
-    : `<button title="створить транскрипт, якщо його немає, і згенерує опис, глави та метадані" onclick="act(${j.id},'describe')">Згенерувати опис</button>`;
+    : (j.has_description
+      ? `<button title="опис уже є — натиск перегенерує його: опис, глави й теги буде перезаписано"
+                 onclick="act(${j.id},'describe',true)">Перегенерувати опис</button>`
+      : `<button title="створить транскрипт, якщо його немає, і згенерує опис, глави та метадані"
+                 onclick="act(${j.id},'describe')">Згенерувати опис</button>`);
   return `<div class="job">
     <div class="top">${badge}<span class="title">${esc(j.title)}</span>
       <span class="hint">${fmtDur(j.duration)}</span></div>
@@ -1515,6 +1678,7 @@ function jobCard(j, showGroup = false) {
     ${j.error ? `<div class="err">${esc(j.error)}</div>` : ""}
     <div class="meta-box">${thumb}<div>${preview}</div></div>
     ${files}
+    ${facts}
     <div class="actions">
       <button ${noAudio} onclick="act(${j.id},'transcribe')">Транскрипт</button>
       ${describeButton}
@@ -1710,6 +1874,112 @@ async function saveMeta(id) {
     setLog([data.message]);
   } catch (e) { setLog([`Помилка: ${e.message}`]); }
   await afterChange();
+}
+function detailState(ok, yes = "є", no = "немає") {
+  return ok ? `<span class="state-ok">${yes}</span>` : `<span class="state-no">${no}</span>`;
+}
+function detailKv(rows) {
+  const items = (rows || []).filter(Boolean).map(r => `<span>${r}</span>`).join("");
+  return items ? `<div class="kv">${items}</div>` : "";
+}
+function detailChips(items) {
+  const chips = (items || []).filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join("");
+  return chips ? `<div class="chips">${chips}</div>` : "";
+}
+function renderDetails(data, focus) {
+  const j = data.job || {};
+  const s = data.subtitles || {};
+  const t = data.transcript || {};
+  const m = data.description || {};
+  const yt = data.youtube || {};
+  document.getElementById("info-title").textContent = `#${j.id} · ${j.title || ""}`;
+  const subParts = [UA[j.status] || j.status, j.slug].filter(Boolean).map(x => esc(x));
+  if (j.url) subParts.push(`<a href="${esc(j.url)}" target="_blank" style="color:var(--accent)">YouTube</a>`);
+  document.getElementById("info-sub").innerHTML = subParts.join(" · ");
+
+  const subSection = `<section class="info-sec ${focus === "subtitles" ? "focus" : ""}">
+    <h3>Субтитри ${detailState(s.exists)}
+      ${s.exists ? `<span class="chip">${s.cues} ${plural(s.cues, "титр", "титри", "титрів")}</span>
+                    <span class="chip">${fmtSize(s.bytes)}</span>` : ""}
+    </h3>
+    ${detailKv([
+      `файл: ${esc(s.path || "—")}`,
+      `субтитри YouTube: ${yt.captions ? "є" : "немає"}`,
+      `транскрипт: ${t.exists ? "є" : "немає"}`,
+    ])}
+    ${s.error ? `<div class="err">${esc(s.error)}</div>` : ""}
+    ${s.exists
+      ? `<details><summary class="hint">Показати SRT</summary><pre>${esc(s.text || "")}</pre></details>`
+      : `<div class="hint" style="margin-top:8px">Файлу subtitles.srt немає. Кнопка «Транскрипт» створить і текст, і субтитри.</div>`}
+  </section>`;
+
+  const chapters = (m.chapters || []).map(c => `${c.time} ${c.title}`);
+  const descSection = `<section class="info-sec ${focus === "description" ? "focus" : ""}">
+    <h3>Опис ${detailState(m.exists)}
+      ${m.exists ? `<span class="chip">${(m.text || "").length} символів</span>` : ""}
+      ${chapters.length ? `<span class="chip">${chapters.length} ${plural(chapters.length, "глава", "глави", "глав")}</span>` : ""}
+    </h3>
+    ${detailKv([
+      `файл: ${esc(m.path || "—")}`,
+      m.title ? `назва: ${esc(m.title)}` : "",
+      m.playlist ? `плейлист: ${esc(m.playlist)}` : "",
+      m.tags && m.tags.length ? `теги: ${esc(m.tags.join(", "))}` : "",
+    ])}
+    ${m.error ? `<div class="err">${esc(m.error)}</div>` : ""}
+    ${m.exists
+      ? `<pre>${esc(m.text || "")}</pre>`
+      : `<div class="hint" style="margin-top:8px">Опису ще немає — натисніть «Згенерувати опис».</div>`}
+    ${chapters.length ? `<div class="hint" style="margin-top:10px">Глави</div>${detailChips(chapters)}` : ""}
+  </section>`;
+
+  const trSection = `<section class="info-sec">
+    <h3>Транскрипт ${detailState(t.exists)}
+      ${t.exists ? `<span class="chip">${t.segments} ${plural(t.segments, "сегмент", "сегменти", "сегментів")}</span>` : ""}
+      ${t.language ? `<span class="chip">${esc(t.language)}</span>` : ""}
+      ${t.duration ? `<span class="chip">${fmtDur(t.duration)}</span>` : ""}
+    </h3>
+    ${detailKv([`файл: ${esc(t.path || "—")}`])}
+    ${t.error ? `<div class="err">${esc(t.error)}</div>` : ""}
+    ${t.exists
+      ? `<pre>${esc(t.text || "")}</pre>${t.truncated ? `<div class="hint">показано початок тексту</div>` : ""}`
+      : `<div class="hint" style="margin-top:8px">Транскрипту ще немає. Кнопка «Транскрипт» на картці створить його з аудіо.</div>`}
+  </section>`;
+
+  const sections = focus === "description"
+    ? [descSection, subSection, trSection]
+    : [subSection, descSection, trSection];
+  document.getElementById("info-body").innerHTML = sections.join("");
+
+  const canDescribe = !!(j.audio_exists || t.exists);
+  const label = m.exists ? "Перегенерувати опис" : "Згенерувати опис";
+  const hint = m.exists
+    ? "опис уже є — натиск перезапише опис, глави й теги"
+    : "транскрипт створиться автоматично, якщо його немає";
+  document.getElementById("info-foot").innerHTML =
+    `<span class="hint">${hint}</span>
+     <button ${canDescribe ? "" : `disabled title="немає ні аудіо, ні транскрипту"`}
+             onclick="detailsDescribe(${j.id}, ${m.exists ? "true" : "false"})">${label}</button>`;
+}
+async function openDetails(id, focus) {
+  const dlg = document.getElementById("info-dlg");
+  const body = document.getElementById("info-body");
+  document.getElementById("info-title").textContent = "Інформація про відео";
+  document.getElementById("info-sub").textContent = "";
+  document.getElementById("info-foot").innerHTML = "";
+  body.innerHTML = `<div class="empty">Завантаження…</div>`;
+  if (!dlg.open) dlg.showModal();
+  const seq = ++detailsSeq;
+  try {
+    const data = await api(`/api/jobs/${id}/details`);
+    if (seq !== detailsSeq) return;
+    renderDetails(data, focus);
+  } catch (e) {
+    if (seq === detailsSeq) body.innerHTML = `<div class="empty bad">Помилка: ${esc(e.message)}</div>`;
+  }
+}
+async function detailsDescribe(id, exists) {
+  document.getElementById("info-dlg").close();
+  await act(id, "describe", exists);
 }
 function setSyncButtonsDisabled(disabled, runningKey = null) {
   document.querySelectorAll(".grp-sync").forEach(btn => {

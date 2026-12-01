@@ -109,6 +109,142 @@ class WebUITests(unittest.TestCase):
         self.assertTrue((self.tmp / "inbox" / "test.yaml").exists())
         self.assertIn("Опис від LLM", (self.tmp / "inbox" / "test.yaml").read_text(encoding="utf-8"))
 
+    def test_job_json_reports_subtitles_and_description(self):
+        """JDET-AC1: картка знає, чи є SRT і чи є опис у sidecar."""
+        self.request("/api/scan", method="POST", data={})
+        job = self.state()["jobs"][0]
+        self.assertFalse(job["has_subtitles"])
+        self.assertFalse(job["has_description"])
+
+        work = self.tmp / "workspace" / job["slug"]
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "subtitles.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:02,000\nПривіт\n", encoding="utf-8"
+        )
+        good = (
+            'title: "Тест"\ndescription: "Готовий опис."\ntags: [docker]\n'
+            'chapters:\n  - "00:00 Вступ"\n'
+        )
+        status, _, _ = self.request("/api/jobs/1/meta", method="PUT", data={"yaml": good})
+        self.assertEqual(status, 200)
+
+        job = self.state()["jobs"][0]
+        self.assertTrue(job["has_subtitles"])
+        self.assertTrue(job["has_description"])
+
+        stub = 'title: "Тест"\ndescription: ""\ntags: []\nchapters: []\n'
+        status, _, _ = self.request("/api/jobs/1/meta", method="PUT", data={"yaml": stub})
+        self.assertEqual(status, 200)
+        self.assertFalse(self.state()["jobs"][0]["has_description"])
+
+    def test_job_details_returns_subtitles_transcript_and_description(self):
+        """JDET-AC2: попап отримує SRT, транскрипт, опис, глави й теги."""
+        from audiotube.transcript import Segment, Transcript
+
+        self.request("/api/scan", method="POST", data={})
+        job = self.state()["jobs"][0]
+        work = self.tmp / "workspace" / job["slug"]
+        Transcript(
+            language="uk",
+            duration=8.0,
+            segments=[Segment(0, 4, "Перший."), Segment(4, 8, "Другий.")],
+        ).save(work / "transcript.json")
+        (work / "subtitles.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:04,000\nПерший.\n\n"
+            "2\n00:00:04,000 --> 00:00:08,000\nДругий.\n",
+            encoding="utf-8",
+        )
+        good = (
+            'title: "Тест"\ndescription: "Готовий опис."\ntags: [docker]\n'
+            'playlist: "Docker"\nchapters:\n  - "00:00 Вступ"\n'
+        )
+        status, _, _ = self.request("/api/jobs/1/meta", method="PUT", data={"yaml": good})
+        self.assertEqual(status, 200)
+
+        status, body, _ = self.request("/api/jobs/1/details")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["job"]["id"], job["id"])
+        self.assertTrue(data["subtitles"]["exists"])
+        self.assertEqual(data["subtitles"]["cues"], 2)
+        self.assertIn("Перший", data["subtitles"]["text"])
+        self.assertTrue(data["transcript"]["exists"])
+        self.assertEqual(data["transcript"]["segments"], 2)
+        self.assertEqual(data["transcript"]["language"], "uk")
+        self.assertIn("Другий", data["transcript"]["text"])
+        self.assertTrue(data["description"]["exists"])
+        self.assertIn("Готовий опис", data["description"]["text"])
+        self.assertEqual(data["description"]["chapters"], [{"time": "00:00", "title": "Вступ"}])
+        self.assertEqual(data["description"]["tags"], ["docker"])
+        self.assertEqual(data["description"]["playlist"], "Docker")
+        self.assertFalse(data["youtube"]["captions"])
+
+    def test_job_details_missing_files_and_unknown_job(self):
+        """JDET-AC3: без файлів — exists=false; невідомий id — 404."""
+        self.request("/api/scan", method="POST", data={})
+        status, body, _ = self.request("/api/jobs/1/details")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertFalse(data["subtitles"]["exists"])
+        self.assertFalse(data["transcript"]["exists"])
+        self.assertFalse(data["description"]["exists"])
+
+        status, body, _ = self.request("/api/jobs/999/details")
+        self.assertEqual(status, 404)
+        self.assertIn("не знайдено", json.loads(body)["message"])
+
+    def test_page_has_status_buttons_and_details_popup(self):
+        """JDET-AC4: кнопки статусів, попап і «Перегенерувати опис» є в розмітці."""
+        status, body, _ = self.request("/")
+        self.assertEqual(status, 200)
+        html = body.decode("utf-8")
+        self.assertIn("субтитри: ", html)
+        self.assertIn("опис: ", html)
+        self.assertIn("openDetails", html)
+        self.assertIn("Перегенерувати опис", html)
+        self.assertIn("'describe',true", html)
+        self.assertIn("/details", html)
+        self.assertIn('id="info-dlg"', html)
+
+    def test_force_describe_overwrites_existing_description(self):
+        """JDET-AC5: force=1 перегенеровує наявний опис; без force — лишає старий."""
+        from audiotube.planner import ContentPlan
+        from audiotube.transcript import Segment, Transcript
+
+        self.request("/api/scan", method="POST", data={})
+        job = self.state()["jobs"][0]
+        Transcript(
+            language="uk",
+            duration=8.0,
+            segments=[Segment(0, 4, "Перший."), Segment(4, 8, "Другий.")],
+        ).save(self.tmp / "workspace" / job["slug"] / "transcript.json")
+        old = (
+            'title: "Стара"\ndescription: "Старий опис."\ntags: [old]\n'
+            'chapters:\n  - "00:00 Старий"\n'
+        )
+        status, _, _ = self.request("/api/jobs/1/meta", method="PUT", data={"yaml": old})
+        self.assertEqual(status, 200)
+
+        plan = ContentPlan(
+            title="Нова назва",
+            description="Новий опис.",
+            tags=["new"],
+            chapters=[{"time": "00:00", "title": "Новий"}],
+        )
+        side = self.tmp / "inbox" / "test.yaml"
+        with mock.patch("audiotube.pipeline.generate_plan", return_value=plan):
+            status, body, _ = self.request("/api/jobs/1/describe", method="POST", data={})
+            self.assertEqual(status, 200, body)
+            self.assertIn("Старий опис", side.read_text(encoding="utf-8"))
+
+            status, body, _ = self.request("/api/jobs/1/describe?force=1", method="POST", data={})
+            self.assertEqual(status, 200, body)
+
+        text = side.read_text(encoding="utf-8")
+        self.assertIn("Новий опис", text)
+        self.assertIn("Нова назва", text)
+        self.assertNotIn("Старий опис", text)
+
     def test_scan_and_actions(self):
         status, body, _ = self.request("/api/scan", method="POST", data={})
         self.assertEqual(status, 200)

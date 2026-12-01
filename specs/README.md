@@ -60,6 +60,7 @@ draft → approved → in-progress → implemented
 | 018 | [Описи й таймкоди для готових відео](018-descriptions-backfill/spec.md) | implemented | `metadata.py`, `pipeline.py`, `youtube.py`, `browser_publish.py`, `cli.py` |
 | 019 | [Транскрипт для наявних відео й кнопка опису](019-transcript-missing-ui-description/spec.md) | implemented | `cli.py`, `pipeline.py`, `webui.py` |
 | 020 | [Повторне завантаження видалених аудіо](020-sync-restore-deleted/spec.md) | implemented | `sync.py`, `db.py`, `cli.py` |
+| 021 | [Картка відео: статус субтитрів і опису з попапом](021-webui-job-details/spec.md) | implemented | `webui.py` |
 
 Спеки 001–004 написані **після** коду (reverse-engineered): вони фіксують поточну поведінку
 як контракт, щоб подальші зміни не ламали її непомітно.
