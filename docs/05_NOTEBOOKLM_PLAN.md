@@ -239,6 +239,7 @@ notebooklm:
   profile: default            # notebooklm -p
   home: ~/.notebooklm         # NOTEBOOKLM_HOME
   include_shared: false       # чужі ноутбуки не чіпаємо
+  exclude_prefixes: [Privat]  # назви, що починаються з цих слів, ігноруються (spec 022)
   delay_seconds: 2            # пауза між завантаженнями
   max_per_run: 20
   download_format: m4a

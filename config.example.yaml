@@ -89,6 +89,7 @@ notebooklm:
   profile: default         # notebooklm -p <профіль>
   home: null               # NOTEBOOKLM_HOME; null = ~/.notebooklm
   include_shared: false    # чужі ноутбуки не чіпаємо
+  exclude_prefixes: [Privat]  # назви, що починаються з цих слів, синк ігнорує повністю
   delay_seconds: 2         # пауза між завантаженнями
   max_per_run: 20          # запобіжник на один запуск
   repair_missing: true     # перекачати, якщо файл зник локально

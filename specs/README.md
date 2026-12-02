@@ -61,6 +61,7 @@ draft → approved → in-progress → implemented
 | 019 | [Транскрипт для наявних відео й кнопка опису](019-transcript-missing-ui-description/spec.md) | implemented | `cli.py`, `pipeline.py`, `webui.py` |
 | 020 | [Повторне завантаження видалених аудіо](020-sync-restore-deleted/spec.md) | implemented | `sync.py`, `db.py`, `cli.py` |
 | 021 | [Картка відео: статус субтитрів і опису з попапом](021-webui-job-details/spec.md) | implemented | `webui.py` |
+| 022 | [Виключення ноутбуків зі синхронізації](022-notebook-exclusions/spec.md) | implemented | `config.py`, `sync.py`, `cli.py`, `webui.py` |
 
 Спеки 001–004 написані **після** коду (reverse-engineered): вони фіксують поточну поведінку
 як контракт, щоб подальші зміни не ламали її непомітно.

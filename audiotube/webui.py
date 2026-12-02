@@ -994,6 +994,7 @@ def report_json(report: SyncReport) -> dict:
         "changed": report.changed,
         "deleted": report.deleted,
         "recovered": report.recovered,
+        "excluded": report.excluded,
         "errors": list(report.errors),
         "items": [
             {"action": i.action, "notebook": i.notebook, "title": i.title, "message": i.message}
@@ -1013,6 +1014,8 @@ def _sync_summary(report: SyncReport, dry_run: bool) -> str:
         parts.append(f"видалено локально {report.deleted}")
     if report.recovered:
         parts.append(f"відновлено видалених {report.recovered}")
+    if report.excluded:
+        parts.append(f"виключено ноутбуків {report.excluded}")
     if report.errors:
         parts.append(f"помилок {len(report.errors)}")
     return ", ".join(parts)

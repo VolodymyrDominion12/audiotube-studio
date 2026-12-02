@@ -169,6 +169,8 @@ class NotebookLMCfg(BaseModel):
     profile: str = "default"
     home: str | None = None  # NOTEBOOKLM_HOME; null = ~/.notebooklm
     include_shared: bool = False  # чужі ноутбуки ( viewer/editor ) не синхронізуємо
+    # ноутбуки, назва яких починається з цих слів, синк повністю ігнорує (spec 022)
+    exclude_prefixes: list[str] = Field(default_factory=lambda: ["Privat"])
     delay_seconds: float = Field(2.0, ge=0, le=60)  # пауза між завантаженнями
     max_per_run: int = Field(20, ge=1)  # запобіжник на один запуск
     repair_missing: bool = True  # перекачати, якщо файл зник локально

@@ -238,6 +238,95 @@ class SyncTests(SyncTestCase):
         self.assertIsNone(self.db.artifact("s1"))
 
 
+class NotebookExclusionTests(SyncTestCase):
+    """Спека 022: ноутбуки з exclude_prefixes синк повністю ігнорує."""
+
+    def test_notebook_starting_with_prefix_is_ignored(self):
+        """SYNC-EXCL-AC1: «Privat …» не качається, папки й записів у БД немає."""
+        private = RemoteNotebook(id="nbpriv123456", title="Privat — щоденник")
+        self.adapter = FakeAdapter(
+            [self.nb, private],
+            {self.nb.id: [artifact("a1")], private.id: [artifact("p1")]},
+        )
+
+        report = self.service().run()
+
+        self.assertEqual(report.excluded, 1)
+        self.assertEqual(report.downloaded, 1)
+        self.assertIsNone(self.db.notebook(private.id))
+        self.assertIsNone(self.db.artifact("p1"))
+        folders = [p.name for p in self.cfg.inbox.iterdir() if p.is_dir()]
+        self.assertEqual(folders, [self.db.notebook(self.nb.id)["slug"]])
+
+    def test_exclusion_is_case_insensitive_and_configurable(self):
+        """SYNC-EXCL-AC2: регістр і пробіли не важать; список береться з конфігу."""
+        lower = RemoteNotebook(id="nbpriv1", title="  privat notes")
+        custom = RemoteNotebook(id="nbpriv2", title="Чернетка")
+        self.cfg.notebooklm.exclude_prefixes = ["Privat", "Чернетка"]
+        self.adapter = FakeAdapter(
+            [lower, custom],
+            {lower.id: [artifact("p1")], custom.id: [artifact("p2")]},
+        )
+
+        report = self.service().run()
+
+        self.assertEqual(report.excluded, 2)
+        self.assertEqual(report.downloaded, 0)
+        self.assertIsNone(self.db.notebook(lower.id))
+        self.assertIsNone(self.db.notebook(custom.id))
+
+    def test_excluded_notebook_is_skipped_even_when_requested(self):
+        """SYNC-EXCL-AC3: явний --notebook Privat не витягує виключений ноутбук."""
+        private = RemoteNotebook(id="nbpriv123456", title="Privat — щоденник")
+        self.adapter = FakeAdapter([private], {private.id: [artifact("p1")]})
+
+        report = self.service().run(notebook="Privat")
+
+        self.assertEqual(report.notebooks, 0)
+        self.assertEqual(report.excluded, 1)
+        self.assertIsNone(self.db.notebook(private.id))
+        self.assertIsNone(self.db.artifact("p1"))
+
+    def test_existing_records_of_excluded_notebook_are_untouched(self):
+        """SYNC-EXCL-AC4: перейменований на «Privat …» ноутбук не стає missing."""
+        self.service().run()
+        path = Path(self.db.artifact("a1")["path"])
+        renamed = RemoteNotebook(id=self.nb.id, title="Privat — Docker")
+        self.adapter._notebooks = [renamed]
+        self.adapter._artifacts = {renamed.id: []}
+
+        report = self.service().run()
+
+        self.assertEqual(report.excluded, 1)
+        self.assertEqual(report.downloaded, 0)
+        self.assertEqual(report.missing, 0)
+        self.assertEqual(self.db.artifact("a1")["state"], "downloaded")
+        self.assertIsNotNone(self.db.notebook(renamed.id))
+        self.assertTrue(path.exists())
+
+    def test_empty_prefixes_disable_exclusion(self):
+        """SYNC-EXCL-AC5: порожній список вимикає фільтр."""
+        private = RemoteNotebook(id="nbpriv123456", title="Privat — щоденник")
+        self.cfg.notebooklm.exclude_prefixes = []
+        self.adapter = FakeAdapter([private], {private.id: [artifact("p1")]})
+
+        report = self.service().run()
+
+        self.assertEqual(report.excluded, 0)
+        self.assertEqual(report.downloaded, 1)
+        self.assertIsNotNone(self.db.notebook(private.id))
+
+    def test_report_exposes_excluded_count(self):
+        """SYNC-EXCL-AC6: лічильник виключених є у звіті CLI/веб-UI."""
+        from audiotube.sync import SyncReport
+        from audiotube.webui import _sync_summary, report_json
+
+        report = SyncReport(excluded=2)
+
+        self.assertEqual(report_json(report)["excluded"], 2)
+        self.assertIn("виключено ноутбуків 2", _sync_summary(report, False))
+
+
 class ArtifactLifecycleTests(SyncTestCase):
     """Спека 005: зниклі артефакти, безпечний --force, перейменування ноутбука."""
 

@@ -137,6 +137,7 @@ def cmd_sync(args) -> int:
             ("змінилося", report.changed),
             ("видалено локально", report.deleted),
             ("відновлено видалених", report.recovered),
+            ("виключено ноутбуків", report.excluded),
         )
         if n
     ]

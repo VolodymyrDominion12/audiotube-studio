@@ -67,6 +67,7 @@ class SyncReport:
     changed: int = 0  # --force: той самий id, інший вміст (версії ще не підтримуються)
     deleted: int = 0  # локальне аудіо свідомо видалено — не качаємо (spec 014)
     recovered: int = 0  # --restore-deleted: видалені аудіо повернуто (spec 020)
+    excluded: int = 0  # ноутбуки з exclude_prefixes — повністю ігноруємо (spec 022)
     errors: list[str] = field(default_factory=list)
     items: list[SyncItem] = field(default_factory=list)
 
@@ -169,6 +170,12 @@ class SyncService:
                 remote = [nb for nb in remote if not nb.shared]
             if notebook:
                 remote = [nb for nb in remote if self._matches(nb, notebook)]
+            excluded = [nb for nb in remote if self._is_excluded(nb)]
+            if excluded:
+                # spec 022: такі ноутбуки не чіпаємо взагалі — ні файлів, ні записів у БД
+                report.excluded = len(excluded)
+                excluded_ids = {nb.id for nb in excluded}
+                remote = [nb for nb in remote if nb.id not in excluded_ids]
 
             for nb in sorted(remote, key=lambda n: n.title.lower()):
                 if stop:
@@ -429,6 +436,12 @@ class SyncService:
     def _matches(nb: RemoteNotebook, query: str) -> bool:
         q = query.lower()
         return q in nb.id.lower() or q in nb.title.lower()
+
+    def _is_excluded(self, nb: RemoteNotebook) -> bool:
+        """spec 022: назва починається з одного з exclude_prefixes (без регістру)."""
+        title = (nb.title or "").strip().casefold()
+        prefixes = (p.strip().casefold() for p in self.cfg.notebooklm.exclude_prefixes)
+        return any(title.startswith(p) for p in prefixes if p)
 
     def _notebook_slug(self, nb: RemoteNotebook) -> str:
         row = self.db.notebook(nb.id)
