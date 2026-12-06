@@ -39,12 +39,21 @@ PRIVACY_TEXT = {
     "unlisted": ("За посиланням", "Unlisted"),
     "private": ("Приватний", "Private"),
 }
+PLAYLIST_PRIVACY_TEXT = {
+    "public": ("Публічний", "Відкритий", "Усі", "Public"),
+    "unlisted": ("Не для всіх", "За посиланням", "Unlisted"),
+    "private": ("Приватний", "Private"),
+}
 
 VIDEO_ID_PATTERNS = (
     r"/video/([A-Za-z0-9_-]{11})(?:[/?#]|$)",
     r"[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)",
     r"youtu\.be/([A-Za-z0-9_-]{11})(?:[/?#]|$)",
     r"/shorts/([A-Za-z0-9_-]{11})(?:[/?#]|$)",
+)
+PLAYLIST_ID_PATTERNS = (
+    r"/playlist/(PL[A-Za-z0-9_-]+)(?:[/?#]|$)",
+    r"[?&]list=(PL[A-Za-z0-9_-]+)(?:[&#]|$)",
 )
 
 AUTH_HINT = (
@@ -89,6 +98,17 @@ def video_id_from(text: str | None) -> str | None:
     return None
 
 
+def playlist_id_from(text: str | None) -> str | None:
+    """Витягує id плейлиста (PL...) з URL Studio або YouTube."""
+    if not text:
+        return None
+    for pattern in PLAYLIST_ID_PATTERNS:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    return None
+
+
 def find_chrome(cfg: Config) -> str | None:
     """Шлях до Chrome: конфіг → $CHROME_PATH → типові назви в PATH."""
     configured = cfg.youtube.browser.chrome
@@ -119,6 +139,8 @@ class PublishPlan:
     synthetic: bool
     thumbnail: Path | None = None
     captions: Path | None = None
+    playlist: str | None = None
+    playlist_privacy: str = "private"
     warnings: list[str] = field(default_factory=list)
 
 
@@ -128,6 +150,8 @@ class PublishOutcome:
     published: bool = False
     thumbnail: bool = False
     captions: bool = False
+    playlist: bool = False
+    playlist_id: str | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -137,29 +161,36 @@ def build_plan(
     *,
     thumbnail: Path | None = None,
     captions: Path | None = None,
+    playlist: str | None = None,
+    playlist_privacy: str = "private",
+    privacy: str | None = None,
 ) -> PublishPlan:
-    """Перетворює метадані у значення полів Studio (spec 016, BROW-R2/R9)."""
+    """Перетворює метадані у значення полів Studio (spec 016, BROW-R2/R9; spec 023)."""
     warnings: list[str] = []
-    privacy = meta.privacy or cfg.youtube.default_privacy
-    if privacy not in PRIVACY_VALUES:
-        privacy = "private"
+    chosen_privacy = privacy or meta.privacy or cfg.youtube.default_privacy
+    if chosen_privacy not in PRIVACY_VALUES:
+        chosen_privacy = "private"
     if meta.publish_at:
         warnings.append(
             "publish_at не підтримується у браузерному режимі: "
             "відео буде збережено як private, заплануйте вихід вручну в Studio"
         )
-        privacy = "private"
+        chosen_privacy = "private"
     if captions and not cfg.youtube.upload_captions:
         captions = None
+    clean_playlist = playlist.strip()[:150] if playlist and playlist.strip() else None
+    pl_privacy = playlist_privacy if playlist_privacy in PRIVACY_VALUES else "private"
     return PublishPlan(
         title=meta.youtube_title(),
         description=meta.youtube_description(cfg.description.footer),
         tags=meta.youtube_tags(cfg.description.default_tags),
-        privacy=privacy,
+        privacy=chosen_privacy,
         made_for_kids=cfg.youtube.made_for_kids,
         synthetic=cfg.youtube.contains_synthetic_media,
         thumbnail=thumbnail,
         captions=captions,
+        playlist=clean_playlist,
+        playlist_privacy=pl_privacy,
         warnings=warnings,
     )
 
@@ -670,8 +701,17 @@ class PlaywrightStudio:
         captions: Path | None,
         review: bool,
         dry_run: bool,
+        playlist: str | None = None,
+        playlist_privacy: str = "private",
     ) -> PublishOutcome:
-        plan = build_plan(meta, self.cfg, thumbnail=thumbnail, captions=captions)
+        plan = build_plan(
+            meta,
+            self.cfg,
+            thumbnail=thumbnail,
+            captions=captions,
+            playlist=playlist,
+            playlist_privacy=playlist_privacy,
+        )
         for warning in plan.warnings:
             self.log(f"! {warning}")
         try:
@@ -689,7 +729,7 @@ class PlaywrightStudio:
 
             self._select_file(video)
             self._wait_details()
-            thumbnail_done = bool(self._fill_details(plan))
+            thumbnail_done, playlist_done = self._fill_details_with_playlist(plan)
             self._advance_to_visibility(plan.privacy)
             self._select_visibility(plan)
 
@@ -722,6 +762,7 @@ class PlaywrightStudio:
                 video_id=video_id,
                 published=True,
                 thumbnail=thumbnail_done,
+                playlist=playlist_done,
                 warnings=list(plan.warnings),
             )
             self._finish_assets(video_id, plan, out)
@@ -739,8 +780,17 @@ class PlaywrightStudio:
         *,
         thumbnail: Path | None,
         captions: Path | None,
+        playlist: str | None = None,
+        playlist_privacy: str = "private",
     ) -> PublishOutcome:
-        plan = build_plan(meta, self.cfg, thumbnail=thumbnail, captions=captions)
+        plan = build_plan(
+            meta,
+            self.cfg,
+            thumbnail=thumbnail,
+            captions=captions,
+            playlist=playlist,
+            playlist_privacy=playlist_privacy,
+        )
         out = PublishOutcome(
             video_id=video_id, published=True, warnings=list(plan.warnings)
         )
@@ -771,6 +821,10 @@ class PlaywrightStudio:
     def _finish_assets(self, video_id: str, plan: PublishPlan, out: PublishOutcome) -> None:
         if plan.thumbnail and not out.thumbnail:
             out.thumbnail = self._set_thumbnail(video_id, plan.thumbnail, out.warnings)
+        if plan.playlist and not out.playlist:
+            out.playlist = self._set_playlist(
+                video_id, plan.playlist, plan.playlist_privacy, out.warnings
+            )
         if plan.captions:
             out.captions = self._set_captions(video_id, plan.captions, out.warnings)
         for warning in out.warnings:
@@ -873,6 +927,20 @@ class PlaywrightStudio:
         if plan.synthetic:
             self._set_synthetic_disclosure()
         return thumbnail_ok
+
+    def _fill_details_with_playlist(self, plan: PublishPlan) -> tuple[bool, bool]:
+        thumbnail_ok = bool(self._fill_details(plan))
+        playlist_ok = False
+        if plan.playlist:
+            try:
+                playlist_ok = self._select_or_create_playlist(
+                    self._dialog(), plan.playlist, plan.playlist_privacy
+                )
+            except Exception as exc:  # noqa: BLE001 — спробуємо на /edit після публікації
+                self.log(
+                    f"! не вдалося вибрати плейлист у діалозі ({exc}) — спробую після публікації"
+                )
+        return thumbnail_ok, playlist_ok
 
     def _set_made_for_kids(self, made_for_kids: bool) -> None:
         name = "VIDEO_MADE_FOR_KIDS_MFK" if made_for_kids else "VIDEO_MADE_FOR_KIDS_NOT_MFK"
@@ -1322,6 +1390,289 @@ class PlaywrightStudio:
         except Exception:  # noqa: BLE001 — мова вже додана
             pass
 
+    # --- плейлисти (spec 023) ---------------------------------------------
+    def _goto_playlists(self) -> None:
+        self._ensure_open("переходу до плейлистів")
+        if self._channel_id:
+            self.page.goto(
+                f"{STUDIO_URL}channel/{self._channel_id}/playlists",
+                wait_until="domcontentloaded",
+                timeout=90_000,
+            )
+            self.session.dismiss_consent()
+            return
+        self.session.goto_studio()
+        link = self.page.locator('a[href*="/playlists"], #menu-item-2').first
+        if link.count() and link.is_visible():
+            link.click(timeout=5_000)
+            return
+        if not self._click_text(("Плейлисти", "Playlists"), timeout=8):
+            raise BrowserError("не вдалося відкрити розділ «Плейлисти» у Studio")
+
+    @staticmethod
+    def _parse_privacy_text(text: str) -> str:
+        low = (text or "").lower()
+        if any(m in low for m in ("приват", "private")):
+            return "private"
+        if any(m in low for m in ("не для всіх", "за посиланням", "unlisted")):
+            return "unlisted"
+        if any(m in low for m in ("публіч", "відкрит", "public")):
+            return "public"
+        return "private"
+
+    def list_playlists(self) -> list[dict]:
+        """Зчитує наявні плейлисти каналу зі сторінки Studio (spec 023, BPL-R4)."""
+        self._goto_playlists()
+        try:
+            self.page.wait_for_selector(
+                'ytcp-playlist-row, ytcp-playlist-table, a[href*="/playlist/"], ytcp-empty-state',
+                timeout=20_000,
+            )
+        except Exception:  # noqa: BLE001 — порожній список або повільне завантаження
+            pass
+        time.sleep(0.8)
+
+        items: list[dict] = []
+        seen: set[str] = set()
+        rows = self.page.locator("ytcp-playlist-row")
+        count = rows.count()
+        for idx in range(min(count, 100)):
+            row = rows.nth(idx)
+            try:
+                raw_text = (row.inner_text() or "").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            link = row.locator('a[href*="/playlist/"], a[href*="list="]').first
+            href = link.get_attribute("href") if link.count() else None
+            pl_id = playlist_id_from(href or "")
+            title = ""
+            for sel in ("#playlist-title", ".playlist-title", 'a[href*="/playlist/"]', "h3"):
+                loc = row.locator(sel).first
+                try:
+                    if loc.count():
+                        title = (loc.inner_text() or "").strip()
+                        if title:
+                            break
+                except Exception:  # noqa: BLE001
+                    continue
+            if not title and raw_text:
+                title = raw_text.splitlines()[0].strip()
+            if not title:
+                continue
+            key = pl_id or title.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            video_count = None
+            m_cnt = re.search(r"\b(\d+)\b", raw_text.splitlines()[-1] if raw_text else "")
+            if m_cnt:
+                try:
+                    video_count = int(m_cnt.group(1))
+                except ValueError:
+                    video_count = None
+            items.append({
+                "id": pl_id,
+                "title": title,
+                "privacy": self._parse_privacy_text(raw_text),
+                "video_count": video_count,
+            })
+
+        if not items:
+            links = self.page.locator('a[href*="/playlist/"]')
+            for idx in range(min(links.count(), 100)):
+                link = links.nth(idx)
+                try:
+                    href = link.get_attribute("href") or ""
+                    title = (link.inner_text() or "").strip()
+                except Exception:  # noqa: BLE001
+                    continue
+                pl_id = playlist_id_from(href)
+                if not title or not pl_id or pl_id in seen:
+                    continue
+                seen.add(pl_id)
+                items.append({
+                    "id": pl_id,
+                    "title": title,
+                    "privacy": "private",
+                    "video_count": None,
+                })
+        return items
+
+    def ensure_playlist(self, title: str, privacy: str = "private") -> dict:
+        """Повертає існуючий плейлист або створює новий у YouTube Studio (spec 023, BPL-R4)."""
+        clean_title = title.strip()[:150]
+        if not clean_title:
+            raise BrowserError("назва плейлиста порожня")
+        pl_privacy = privacy if privacy in PRIVACY_VALUES else "private"
+        for existing in self.list_playlists():
+            if existing["title"].strip().lower() == clean_title.lower():
+                self.log(f"знайдено наявний плейлист «{existing['title']}»")
+                return existing
+
+        try:
+            self._ensure_open("створення плейлиста")
+            opened = self._click_text(("Новий плейлист", "New playlist"), timeout=4)
+            if not opened:
+                self._click_text(("Створити", "Create"), timeout=6)
+                time.sleep(0.5)
+                if not self._click_text(("Новий плейлист", "New playlist"), timeout=6):
+                    raise BrowserError("не знайдено кнопку «Новий плейлист»")
+
+            dialog = self.page.locator(
+                "ytcp-playlist-creation-dialog tp-yt-paper-dialog, "
+                "ytcp-playlist-creation-dialog, tp-yt-paper-dialog:visible"
+            ).last
+            dialog.wait_for(state="visible", timeout=15_000)
+
+            title_box = dialog.locator(
+                '#title-textarea #textbox, ytcp-form-input-container textarea, '
+                'ytcp-form-input-container input, input[type="text"]'
+            ).first
+            title_box.wait_for(state="visible", timeout=10_000)
+            self._fill_editable(title_box, clean_title)
+
+            self._set_playlist_privacy_in_dialog(dialog, pl_privacy)
+
+            create_btn = dialog.locator("#create-button").first
+            if create_btn.count() and create_btn.is_visible():
+                create_btn.click(timeout=5_000)
+            elif not self._click_text(("Створити", "Create"), scope=dialog, timeout=6):
+                raise BrowserError("не знайдено кнопку «Створити» у діалозі плейлиста")
+
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                self._ensure_open("очікування створення плейлиста")
+                try:
+                    if not dialog.is_visible():
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.4)
+
+            self.log(f"створено плейлист «{clean_title}» ({pl_privacy})")
+            for item in self.list_playlists():
+                if item["title"].strip().lower() == clean_title.lower():
+                    return item
+            return {"id": None, "title": clean_title, "privacy": pl_privacy, "video_count": 0}
+        except BrowserError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserError(
+                f"не вдалося створити плейлист «{clean_title}»: {exc}"
+                + self._screenshot("playlist-create-error")
+            ) from exc
+
+    def _set_playlist_privacy_in_dialog(self, dialog, privacy: str) -> None:
+        labels = PLAYLIST_PRIVACY_TEXT.get(privacy, PLAYLIST_PRIVACY_TEXT["private"])
+        trigger = dialog.locator(
+            "ytcp-text-dropdown-trigger, #privacy-select, tp-yt-paper-dropdown-menu"
+        ).first
+        if trigger.count() and trigger.is_visible():
+            trigger.click(timeout=3_000)
+            time.sleep(0.4)
+            if not self._click_text(labels, timeout=5):
+                self.log(f"! не вдалося вибрати приватність плейлиста {privacy}")
+        else:
+            self._click_text(labels, scope=dialog, timeout=3)
+
+    def _select_or_create_playlist(self, scope, title: str, privacy: str) -> bool:
+        """Обирає або створює плейлист у діалозі деталей відео (або на /edit)."""
+        clean_title = title.strip()[:150]
+        if not clean_title:
+            return False
+        self._ensure_open("вибору плейлиста")
+        trigger = scope.locator(
+            "ytcp-video-metadata-playlists ytcp-text-dropdown-trigger, "
+            "ytcp-video-metadata-playlists #trigger, "
+            "ytcp-video-metadata-playlists .dropdown-trigger"
+        ).first
+        if not (trigger.count() and trigger.is_visible()):
+            return False
+        trigger.click(timeout=5_000)
+        time.sleep(0.6)
+
+        picker = self.page.locator(
+            "ytcp-playlist-dialog tp-yt-paper-dialog, ytcp-playlist-dialog, tp-yt-paper-dialog:visible"
+        ).last
+        picker.wait_for(state="visible", timeout=10_000)
+
+        found = self._check_playlist_item(picker, clean_title)
+        if not found:
+            new_btn = picker.locator(".new-playlist-button, #new-playlist-button").first
+            if new_btn.count() and new_btn.is_visible():
+                new_btn.click(timeout=4_000)
+            elif not self._click_text(("Новий плейлист", "New playlist"), scope=picker, timeout=5):
+                raise BrowserError("у виборі плейлистів немає кнопки «Новий плейлист»")
+            time.sleep(0.4)
+            creation = self.page.locator(
+                "ytcp-playlist-creation-dialog tp-yt-paper-dialog, "
+                "ytcp-playlist-dialog textarea, tp-yt-paper-dialog:visible"
+            ).last
+            title_box = creation.locator(
+                '#title-textarea #textbox, textarea, input[type="text"]'
+            ).first
+            title_box.wait_for(state="visible", timeout=8_000)
+            self._fill_editable(title_box, clean_title)
+            self._set_playlist_privacy_in_dialog(creation, privacy)
+            create_btn = creation.locator("#create-button").first
+            if create_btn.count() and create_btn.is_visible():
+                create_btn.click(timeout=4_000)
+            else:
+                self._click_text(("Створити", "Create"), scope=creation, timeout=5)
+            time.sleep(1.0)
+            self._check_playlist_item(picker, clean_title, only_if_unchecked=True)
+            self.log(f"створено плейлист «{clean_title}» ({privacy})")
+
+        done_btn = picker.locator("ytcp-button.done-button, .done-button, #done-button").first
+        if done_btn.count() and done_btn.is_visible():
+            done_btn.click(timeout=4_000)
+        else:
+            self._click_text(("Готово", "Done"), scope=picker, timeout=5)
+        time.sleep(0.4)
+        self.log(f"додано в плейлист «{clean_title}»")
+        return True
+
+    def _check_playlist_item(self, picker, title: str, *, only_if_unchecked: bool = False) -> bool:
+        needle = title.strip().lower()
+        items = picker.locator("ytcp-checkbox-lit, tp-yt-paper-checkbox, li")
+        for idx in range(min(items.count(), 100)):
+            item = items.nth(idx)
+            try:
+                text = (item.inner_text() or "").strip().lower()
+            except Exception:  # noqa: BLE001
+                continue
+            if text != needle and needle not in text.splitlines():
+                continue
+            checked = item.get_attribute("aria-checked")
+            if checked != "true":
+                item.click(timeout=3_000)
+            elif not only_if_unchecked:
+                pass
+            return True
+        return False
+
+    def _set_playlist(
+        self, video_id: str, title: str, privacy: str, warnings: list[str]
+    ) -> bool:
+        """Додає відео в плейлист на сторінці редагування (фолбек після діалогу)."""
+        try:
+            self._ensure_open("переходу до вибору плейлиста")
+            self.page.goto(
+                f"{STUDIO_URL}video/{video_id}/edit",
+                wait_until="domcontentloaded",
+                timeout=90_000,
+            )
+            self.session.dismiss_consent()
+            if not self._select_or_create_playlist(self.page, title, privacy):
+                raise BrowserError("не знайдено список плейлистів на сторінці редагування")
+            if not self._save_edit_page(allow_disabled=True):
+                warnings.append("плейлист вибрано, але кнопка «Зберегти» не підтвердила зміну")
+                return False
+            return True
+        except Exception as exc:  # noqa: BLE001 — best-effort
+            warnings.append(f"плейлист «{title}» не встановлено: {exc}")
+            return False
+
     # --- закриття ---------------------------------------------------------
     def close(self) -> None:
         self.session.close()
@@ -1334,7 +1685,7 @@ class PlaywrightStudio:
 
 
 class BrowserPublisher:
-    """Публікує задачу через браузер, зберігаючи стан у SQLite (spec 016)."""
+    """Публікує задачу через браузер, зберігаючи стан у SQLite (spec 016, 023)."""
 
     def __init__(self, pipe: "Pipeline", log=None, driver: StudioDriver | None = None):
         self.pipe = pipe
@@ -1343,6 +1694,7 @@ class BrowserPublisher:
         self._driver = driver
         self._session: ChromeSession | None = None
         self._dry_run = False
+        self.last_auth_error = False
 
     def _get_driver(self) -> StudioDriver:
         if self._driver is None:
@@ -1354,10 +1706,34 @@ class BrowserPublisher:
     def sign_in(self, *, interactive: bool = True) -> str:
         return self._get_driver().sign_in(interactive=interactive)
 
-    def publish(self, job: "Job", *, review: bool = False, dry_run: bool = False) -> "Job":
+    def list_playlists(self) -> list[dict]:
+        """Повертає список плейлистів каналу через браузер (spec 023)."""
+        driver = self._get_driver()
+        channel = driver.sign_in(interactive=True)
+        self.log(f"канал: {channel}")
+        return driver.list_playlists()
+
+    def ensure_playlist(self, title: str, privacy: str = "private") -> dict:
+        """Знаходить або створює плейлист у YouTube Studio через браузер (spec 023)."""
+        driver = self._get_driver()
+        channel = driver.sign_in(interactive=True)
+        self.log(f"канал: {channel}")
+        return driver.ensure_playlist(title, privacy=privacy)
+
+    def publish(
+        self,
+        job: "Job",
+        *,
+        review: bool = False,
+        dry_run: bool = False,
+        playlist: str | None = None,
+        playlist_privacy: str = "private",
+        privacy: str | None = None,
+    ) -> "Job":
         from audiotube.metadata import load_meta
         from audiotube.pipeline import STATUS_ORDER
 
+        self.last_auth_error = False
         if job.status == "done":
             self.log(f"[{job.id}] уже опубліковано ({job.url}); пропускаю")
             return job
@@ -1382,6 +1758,11 @@ class BrowserPublisher:
         except Exception as exc:  # noqa: BLE001
             return self._fail(job, f"метадані: {exc}")
 
+        if privacy in PRIVACY_VALUES:
+            meta = meta.model_copy(update={"privacy": privacy})
+
+        clean_playlist = playlist.strip() if playlist and playlist.strip() else None
+
         # dry-run не має права навіть створювати .srt з транскрипту
         subtitles = None
         if not dry_run:
@@ -1398,13 +1779,14 @@ class BrowserPublisher:
             if not job.video or not job.video.exists():
                 return self._fail(job, f"файл відео не знайдено: {job.video}")
             if dry_run:
-                privacy = meta.privacy or self.cfg.youtube.default_privacy
+                shown_privacy = meta.privacy or self.cfg.youtube.default_privacy
                 self.log(
                     f"[{job.id}] dry-run: перевірю доступ до Studio; "
-                    f"«{meta.youtube_title()}», приватність {privacy}, "
+                    f"«{meta.youtube_title()}», приватність {shown_privacy}, "
                     f"теги: {len(meta.youtube_tags(self.cfg.description.default_tags))}, "
                     f"обкладинка: {'є' if thumbnail else 'немає'}, "
                     f"субтитри: {'є' if job.subtitles and job.subtitles.exists() else 'немає'}"
+                    + (f", плейлист: «{clean_playlist}»" if clean_playlist else "")
                 )
 
         try:
@@ -1413,23 +1795,48 @@ class BrowserPublisher:
             self.log(f"[{job.id}] канал: {channel}")
             if job.video_id:
                 self.log(f"[{job.id}] відео вже на YouTube ({job.url}); догружаю обкладинку/субтитри")
-                out = driver.finish(
-                    job.video_id, meta, thumbnail=thumbnail, captions=subtitles
-                )
+                if clean_playlist:
+                    out = driver.finish(
+                        job.video_id,
+                        meta,
+                        thumbnail=thumbnail,
+                        captions=subtitles,
+                        playlist=clean_playlist,
+                        playlist_privacy=playlist_privacy,
+                    )
+                else:
+                    out = driver.finish(
+                        job.video_id, meta, thumbnail=thumbnail, captions=subtitles
+                    )
                 self._log_warnings(job, out)
-                return self.pipe.db.update(job.id, status="done", error=None)
+                updates = {"status": "done", "error": None}
+                if clean_playlist and (out.playlist or out.playlist_id):
+                    updates["playlist_id"] = out.playlist_id or clean_playlist
+                return self.pipe.db.update(job.id, **updates)
 
             if not job.video:
                 return self._fail(job, "немає шляху до відеофайлу")
             self.log(f"[{job.id}] завантажую через браузер: «{meta.title}»")
-            out = driver.publish(
-                job.video,
-                meta,
-                thumbnail=thumbnail,
-                captions=subtitles,
-                review=review,
-                dry_run=dry_run,
-            )
+            if clean_playlist:
+                out = driver.publish(
+                    job.video,
+                    meta,
+                    thumbnail=thumbnail,
+                    captions=subtitles,
+                    review=review,
+                    dry_run=dry_run,
+                    playlist=clean_playlist,
+                    playlist_privacy=playlist_privacy,
+                )
+            else:
+                out = driver.publish(
+                    job.video,
+                    meta,
+                    thumbnail=thumbnail,
+                    captions=subtitles,
+                    review=review,
+                    dry_run=dry_run,
+                )
             self._log_warnings(job, out)
             if dry_run:
                 self.log(f"[{job.id}] dry-run завершено, БД не змінено")
@@ -1441,16 +1848,26 @@ class BrowserPublisher:
                     status="uploaded",
                     error="не вдалося визначити video_id; перевірте Studio",
                 )
-            job = self.pipe.db.update(
-                job.id, video_id=out.video_id, status="uploaded", error=None
-            )
+            job_updates: dict = {"video_id": out.video_id, "status": "uploaded", "error": None}
+            if clean_playlist and (out.playlist or out.playlist_id):
+                job_updates["playlist_id"] = out.playlist_id or clean_playlist
+            job = self.pipe.db.update(job.id, **job_updates)
             self.pipe.db.record_upload(job.id, out.video_id)
+            if clean_playlist and out.playlist_id:
+                self.pipe.db.upsert_playlist(
+                    title=clean_playlist,
+                    youtube_id=out.playlist_id,
+                    privacy=playlist_privacy,
+                )
             self.log(f"[{job.id}] завантажено: {job.url}")
             return self.pipe.db.update(job.id, status="done", error=None)
         except VideoIdUnknown as exc:
             return self.pipe.db.update(
                 job.id, status="uploaded", error=str(exc)
             )
+        except BrowserAuthError as exc:
+            self.last_auth_error = True
+            return self._fail(job, f"браузер: {exc}")
         except Exception as exc:  # noqa: BLE001 — одна задача не має валити решту
             return self._fail(job, f"браузер: {exc}")
 

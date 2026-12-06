@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import sqlite3
 import threading
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -24,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import yaml
 
 from audiotube import AUDIO_EXTENSIONS
+from audiotube.browser_publish import PRIVACY_VALUES, BrowserAuthError
 from audiotube.config import Config
 from audiotube.daemon import daemon_lock, next_upload_at
 from audiotube.db import Database, Job, QuotaTracker
@@ -225,6 +227,35 @@ class WebApp:
             "log": [],
             "video_id": None,
         }
+        # spec 023: відкладена браузерна черга з інтервалом (типово 30 хв)
+        self._queue_lock = threading.Lock()
+        self._queue_stop = threading.Event()
+        self._queue_wake = threading.Event()
+        self._queue_running = False
+        self._queue_thread: threading.Thread | None = None
+        with Database(self.cfg.db_path) as db:
+            db.recover_browser_queue()
+            queue_enabled = db.get_kv("browser_queue_enabled", "0") == "1"
+        if queue_enabled:
+            self._ensure_queue_thread()
+
+    def _ensure_queue_thread(self) -> None:
+        with self._queue_lock:
+            if self._queue_stop.is_set():
+                return
+            if self._queue_thread is None or not self._queue_thread.is_alive():
+                self._queue_thread = threading.Thread(
+                    target=self._queue_loop, daemon=True, name="browser-queue"
+                )
+                self._queue_thread.start()
+
+    def shutdown(self) -> None:
+        """Зупиняє фоновий планувальник браузерної черги."""
+        self._queue_stop.set()
+        self._queue_wake.set()
+        thread = self._queue_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
 
     # --- браузерна публікація (spec 016) ------------------------------------
     def start_browser_upload(self, job_id: int, review: bool = False) -> dict:
@@ -295,6 +326,449 @@ class WebApp:
     def browser_snapshot(self) -> dict:
         with self._browser_lock:
             return {"ok": True, **self.browser_state}
+
+    # --- плейлисти й відкладена браузерна черга (spec 023) -----------------
+    def playlists(self) -> dict:
+        """BPL-AC1: повертає плейлисти з SQLite, доповнені plan.known_playlists без дублікатів."""
+        with Database(self.cfg.db_path) as db:
+            rows = [dict(r) for r in db.list_playlists()]
+        seen: set[str] = set()
+        items: list[dict] = []
+        for row in rows:
+            title = (row.get("title") or "").strip()
+            if not title:
+                continue
+            seen.add(title.lower())
+            row["source"] = (
+                "youtube" if (row.get("synced_at") or row.get("youtube_id")) else "local"
+            )
+            items.append(row)
+        for known in self.cfg.plan.known_playlists:
+            clean = (known or "").strip()
+            if not clean or clean.lower() in seen:
+                continue
+            seen.add(clean.lower())
+            items.append({
+                "id": None,
+                "youtube_id": None,
+                "title": clean,
+                "privacy": "private",
+                "video_count": None,
+                "synced_at": None,
+                "created_at": None,
+                "source": "config",
+            })
+        items.sort(key=lambda p: (p.get("title") or "").lower())
+        return {"ok": True, "playlists": items}
+
+    def start_playlists_sync(self) -> dict:
+        """BPL-AC2: запускає фонове зчитування плейлистів з YouTube Studio через Chrome."""
+        with self._browser_lock:
+            if self.browser_thread is not None and self.browser_thread.is_alive():
+                raise Busy("браузер уже працює — дочекайтеся завершення")
+            self.browser_state = {
+                "status": "running",
+                "job": None,
+                "review": False,
+                "message": "оновлюю список плейлистів у YouTube Studio…",
+                "log": ["відкриваю Chrome для синхронізації плейлистів…"],
+                "video_id": None,
+            }
+            self.browser_thread = threading.Thread(
+                target=self._sync_playlists, daemon=True
+            )
+            self.browser_thread.start()
+        return {"ok": True, "started": True, "op": "playlists_sync"}
+
+    def _sync_playlists(self) -> None:
+        from audiotube.browser_publish import BrowserPublisher
+
+        logs: list[str] = []
+
+        def log(message) -> None:
+            logs.append(str(message))
+            self.browser_state["log"] = logs[-200:]
+            self.browser_state["message"] = str(message)
+
+        pipe = Pipeline(self.cfg, log=log, interactive=True)
+        try:
+            publisher = BrowserPublisher(pipe, log=log)
+            try:
+                items = publisher.list_playlists()
+            finally:
+                publisher.close()
+            pipe.db.replace_synced_playlists(items)
+            msg = f"синхронізовано плейлистів: {len(items)}"
+            self.browser_state["status"] = "done"
+            self.browser_state["message"] = msg
+            self.browser_state["log"] = (logs + [msg])[-200:]
+        except Exception as exc:  # noqa: BLE001
+            self.browser_state["status"] = "error"
+            self.browser_state["message"] = str(exc)
+            self.browser_state["log"] = (logs + [f"помилка: {exc}"])[-200:]
+        finally:
+            pipe.db.close()
+
+    def start_playlist_create(self, title: str, privacy: str = "private") -> dict:
+        """BPL-AC3: створює (або знаходить існуючий) плейлист через браузер і зберігає в БД."""
+        clean = (title or "").strip()
+        if not clean:
+            raise WebError("вкажіть назву плейлиста")
+        priv = (privacy or "private").strip() or "private"
+        if priv not in PRIVACY_VALUES:
+            raise WebError(f"невідома приватність: {priv}. Можливі: {', '.join(PRIVACY_VALUES)}")
+        with self._browser_lock:
+            if self.browser_thread is not None and self.browser_thread.is_alive():
+                raise Busy("браузер уже працює — дочекайтеся завершення")
+            self.browser_state = {
+                "status": "running",
+                "job": None,
+                "review": False,
+                "message": f"створюю плейлист «{clean}» ({priv})…",
+                "log": [f"відкриваю Chrome для створення плейлиста «{clean}»…"],
+                "video_id": None,
+            }
+            self.browser_thread = threading.Thread(
+                target=self._create_playlist, args=(clean, priv), daemon=True
+            )
+            self.browser_thread.start()
+        return {"ok": True, "started": True, "title": clean, "privacy": priv}
+
+    def _create_playlist(self, title: str, privacy: str) -> None:
+        from audiotube.browser_publish import BrowserPublisher
+
+        logs: list[str] = []
+
+        def log(message) -> None:
+            logs.append(str(message))
+            self.browser_state["log"] = logs[-200:]
+            self.browser_state["message"] = str(message)
+
+        pipe = Pipeline(self.cfg, log=log, interactive=True)
+        try:
+            publisher = BrowserPublisher(pipe, log=log)
+            try:
+                pl = publisher.ensure_playlist(title, privacy=privacy)
+            finally:
+                publisher.close()
+            pipe.db.upsert_playlist(
+                youtube_id=pl.get("id") or pl.get("youtube_id"),
+                title=pl.get("title") or title,
+                privacy=pl.get("privacy") or privacy,
+                video_count=pl.get("video_count"),
+                synced=True,
+            )
+            msg = f"плейлист «{pl.get('title') or title}» готовий"
+            self.browser_state["status"] = "done"
+            self.browser_state["message"] = msg
+            self.browser_state["log"] = (logs + [msg])[-200:]
+        except Exception as exc:  # noqa: BLE001
+            self.browser_state["status"] = "error"
+            self.browser_state["message"] = str(exc)
+            self.browser_state["log"] = (logs + [f"помилка: {exc}"])[-200:]
+        finally:
+            pipe.db.close()
+
+    @staticmethod
+    def _parse_interval(value) -> int:
+        try:
+            interval = int(value)
+        except (TypeError, ValueError) as exc:
+            raise WebError("інтервал має бути цілим числом хвилин") from exc
+        if interval < 1:
+            raise WebError("інтервал має бути не менше 1 хвилини")
+        return interval
+
+    def browser_queue_state(self) -> dict:
+        with Database(self.cfg.db_path) as db:
+            enabled = db.get_kv("browser_queue_enabled", "0") == "1"
+            interval_raw = db.get_kv("browser_queue_interval_min", "30")
+            try:
+                interval = max(1, int(interval_raw or 30))
+            except ValueError:
+                interval = 30
+            next_at = db.get_kv("browser_queue_next_at") or None
+            last_at = db.get_kv("browser_queue_last_at") or None
+            items = db.list_browser_queue()
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "running": bool(self._queue_running),
+            "interval_minutes": interval,
+            "next_run_at": next_at,
+            "last_run_at": last_at,
+            "items": items,
+        }
+
+    def enqueue_browser_queue(
+        self,
+        job_ids: list[int],
+        *,
+        playlist_title: str,
+        playlist_privacy: str = "private",
+        video_privacy: str = "private",
+        interval_minutes: int = 30,
+        start: bool = True,
+    ) -> dict:
+        clean_playlist = (playlist_title or "").strip()
+        if not clean_playlist:
+            raise WebError("вкажіть назву плейлиста")
+        pl_priv = (playlist_privacy or "private").strip() or "private"
+        vid_priv = (video_privacy or "private").strip() or "private"
+        if pl_priv not in PRIVACY_VALUES:
+            raise WebError(f"невідома приватність плейлиста: {pl_priv}")
+        if vid_priv not in PRIVACY_VALUES:
+            raise WebError(f"невідома приватність відео: {vid_priv}")
+        interval = self._parse_interval(interval_minutes)
+        if not isinstance(job_ids, list) or not job_ids:
+            raise WebError("оберіть хоча б одне відео для черги")
+
+        valid_ids: list[int] = []
+        seen_ids: set[int] = set()
+        with Database(self.cfg.db_path) as db:
+            for raw_id in job_ids:
+                try:
+                    jid = int(raw_id)
+                except (TypeError, ValueError) as exc:
+                    raise WebError(f"некоректний id задачі: {raw_id}") from exc
+                if jid in seen_ids:
+                    continue
+                seen_ids.add(jid)
+                job = db.get(jid)
+                if job is None:
+                    raise NotFound(f"задачу {jid} не знайдено")
+                if job.status == "done":
+                    raise WebError(f"задача #{jid} уже опублікована")
+                if job.status not in ("rendered", "uploaded"):
+                    raise WebError(f"задача #{jid}: спершу відрендеріть відео")
+                if not job.video_id and not (job.video and job.video.exists()):
+                    raise WebError(f"задача #{jid}: файл відео не знайдено")
+                valid_ids.append(jid)
+
+            if db.find_playlist_by_title(clean_playlist) is None:
+                db.upsert_playlist(title=clean_playlist, privacy=pl_priv)
+
+            was_enabled = db.get_kv("browser_queue_enabled", "0") == "1"
+            added = db.enqueue_browser_items(
+                valid_ids,
+                playlist_title=clean_playlist,
+                playlist_privacy=pl_priv,
+                video_privacy=vid_priv,
+            )
+            db.set_kv("browser_queue_interval_min", str(interval))
+            if start:
+                if not was_enabled:
+                    db.set_kv("browser_queue_next_at", "")
+                db.set_kv("browser_queue_enabled", "1")
+        if start:
+            self._ensure_queue_thread()
+            self._queue_wake.set()
+        return {"ok": True, "added": added, "queue": self.browser_queue_state()}
+
+    def start_browser_queue(self, interval_minutes: int | None = None) -> dict:
+        with Database(self.cfg.db_path) as db:
+            if interval_minutes is not None:
+                db.set_kv("browser_queue_interval_min", str(self._parse_interval(interval_minutes)))
+            db.set_kv("browser_queue_enabled", "1")
+        self._ensure_queue_thread()
+        self._queue_wake.set()
+        return self.browser_queue_state()
+
+    def pause_browser_queue(self) -> dict:
+        with Database(self.cfg.db_path) as db:
+            db.set_kv("browser_queue_enabled", "0")
+        self._queue_wake.set()
+        return self.browser_queue_state()
+
+    def run_next_browser_queue(self) -> dict:
+        with Database(self.cfg.db_path) as db:
+            db.set_kv("browser_queue_next_at", "")
+            db.set_kv("browser_queue_enabled", "1")
+        self._ensure_queue_thread()
+        self._queue_wake.set()
+        return self.browser_queue_state()
+
+    def delete_browser_queue_item(self, item_id: int) -> dict:
+        with Database(self.cfg.db_path) as db:
+            item = db.get_browser_queue_item(item_id)
+            if item is None:
+                raise NotFound(f"запис черги {item_id} не знайдено")
+            if item["status"] == "running":
+                raise Busy("позиція зараз завантажується — дочекайтеся завершення")
+            db.delete_browser_queue_item(item_id)
+        return self.browser_queue_state()
+
+    def clear_browser_queue(self) -> dict:
+        with Database(self.cfg.db_path) as db:
+            removed = db.clear_finished_browser_queue()
+        state = self.browser_queue_state()
+        state["removed"] = removed
+        return state
+
+    def _queue_loop(self) -> None:
+        while not self._queue_stop.is_set():
+            self._queue_wake.clear()
+            if not self.cfg.db_path.exists():
+                break
+            try:
+                with Database(self.cfg.db_path) as db:
+                    enabled = db.get_kv("browser_queue_enabled", "0") == "1"
+                    next_at_raw = db.get_kv("browser_queue_next_at") or ""
+                    pending = db.next_pending_browser_item() if enabled else None
+            except sqlite3.Error:
+                if self._queue_stop.is_set():
+                    break
+                self._queue_wake.wait(timeout=1.0)
+                continue
+
+            if not enabled or pending is None:
+                self._queue_wake.wait(timeout=5.0)
+                continue
+
+            wait_sec = 0.0
+            if next_at_raw:
+                try:
+                    next_dt = datetime.fromisoformat(next_at_raw)
+                    if next_dt.tzinfo is None:
+                        next_dt = next_dt.replace(tzinfo=timezone.utc)
+                    wait_sec = (next_dt - datetime.now(timezone.utc)).total_seconds()
+                except ValueError:
+                    wait_sec = 0.0
+
+            if wait_sec > 0:
+                self._queue_wake.wait(timeout=min(5.0, wait_sec))
+                continue
+
+            with self._browser_lock:
+                if self.browser_thread is not None and self.browser_thread.is_alive():
+                    busy = True
+                    worker = None
+                else:
+                    busy = False
+                    self._queue_running = True
+                    self.browser_state = {
+                        "status": "running",
+                        "job": pending["job_id"],
+                        "review": False,
+                        "message": f"черга: завантажую #{pending['job_id']} у «{pending['playlist_title']}»…",
+                        "log": [f"черга: старт #{pending['job_id']} → «{pending['playlist_title']}»"],
+                        "video_id": None,
+                    }
+                    worker = threading.Thread(
+                        target=self._run_queue_item, args=(pending,), daemon=True
+                    )
+                    self.browser_thread = worker
+                    worker.start()
+
+            if busy:
+                self._queue_wake.wait(timeout=1.0)
+                continue
+
+            while worker.is_alive() and not self._queue_stop.is_set():
+                worker.join(timeout=0.5)
+
+    def _run_queue_item(self, item: dict) -> None:
+        from audiotube.browser_publish import BrowserPublisher
+
+        logs: list[str] = []
+
+        def log(message) -> None:
+            logs.append(str(message))
+            self.browser_state["log"] = logs[-200:]
+            self.browser_state["message"] = str(message)
+
+        item_id = int(item["id"])
+        job_id = int(item["job_id"])
+        now_start = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        pipe = Pipeline(self.cfg, log=log, interactive=False)
+        auth_error = False
+        err_msg = ""
+        job = None
+        try:
+            pipe.db.update_browser_queue_item(item_id, status="running", started_at=now_start)
+            job = pipe.db.get(job_id)
+            if job is None:
+                raise NotFound(f"задачу {job_id} не знайдено")
+            publisher = BrowserPublisher(pipe, log=log)
+            try:
+                job = publisher.publish(
+                    job,
+                    review=False,
+                    playlist=item["playlist_title"],
+                    playlist_privacy=item["playlist_privacy"],
+                    privacy=item["video_privacy"],
+                )
+            finally:
+                auth_error = bool(getattr(publisher, "last_auth_error", False))
+                publisher.close()
+            job = pipe.db.get(job_id) or job
+            if auth_error:
+                err_msg = (job.error if job and job.error else "") or "потрібен вхід у YouTube"
+        except BrowserAuthError as exc:
+            auth_error = True
+            err_msg = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            err_msg = str(exc)
+
+        try:
+            now_dt = datetime.now(timezone.utc)
+            now_iso = now_dt.isoformat(timespec="seconds")
+            interval_raw = pipe.db.get_kv("browser_queue_interval_min", "30")
+            try:
+                interval = max(1, int(interval_raw or 30))
+            except ValueError:
+                interval = 30
+            next_iso = (now_dt + timedelta(minutes=interval)).isoformat(timespec="seconds")
+
+            if auth_error:
+                msg = err_msg or "немає входу в YouTube"
+                pipe.db.update_browser_queue_item(
+                    item_id, status="error", error=msg, finished_at=now_iso
+                )
+                pipe.db.set_kv("browser_queue_enabled", "0")
+                pipe.db.set_kv("browser_queue_next_at", "")
+                self.browser_state["status"] = "error"
+                self.browser_state["message"] = msg
+                self.browser_state["log"] = (logs + [f"помилка входу (пауза): {msg}"])[-200:]
+            elif job is not None and job.status == "done" and not err_msg:
+                pipe.db.update_browser_queue_item(
+                    item_id,
+                    status="done",
+                    video_id=job.video_id,
+                    playlist_id=job.playlist_id,
+                    error=None,
+                    finished_at=now_iso,
+                )
+                if job.playlist_id and str(job.playlist_id).startswith("PL"):
+                    pipe.db.upsert_playlist(
+                        youtube_id=str(job.playlist_id),
+                        title=item["playlist_title"],
+                        privacy=item["playlist_privacy"],
+                    )
+                pipe.db.set_kv("browser_queue_last_at", now_iso)
+                pipe.db.set_kv("browser_queue_next_at", next_iso)
+                done_msg = f"готово: {job.url}" if job.video_id else "готово"
+                self.browser_state["video_id"] = job.video_id
+                self.browser_state["status"] = "done"
+                self.browser_state["message"] = done_msg
+                self.browser_state["log"] = (logs + [done_msg])[-200:]
+            else:
+                msg = err_msg or (job.error if job and job.error else "помилка браузерного завантаження")
+                pipe.db.update_browser_queue_item(
+                    item_id,
+                    status="error",
+                    video_id=job.video_id if job else None,
+                    error=msg,
+                    finished_at=now_iso,
+                )
+                pipe.db.set_kv("browser_queue_last_at", now_iso)
+                pipe.db.set_kv("browser_queue_next_at", next_iso)
+                self.browser_state["status"] = "error"
+                self.browser_state["message"] = msg
+                self.browser_state["log"] = (logs + [f"помилка: {msg}"])[-200:]
+        finally:
+            self._queue_running = False
+            pipe.db.close()
 
     # --- серіалізація стану --------------------------------------------------
     def _snapshot(self, *, with_jobs: bool) -> dict:
@@ -1138,6 +1612,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.app.daemon_state())
             elif parts == ["api", "browser"]:
                 self._json(200, self.app.browser_snapshot())
+            elif parts == ["api", "playlists"]:
+                self._json(200, self.app.playlists())
+            elif parts == ["api", "browser-queue"]:
+                self._json(200, self.app.browser_queue_state())
             elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "meta":
                 self._json(200, self.app.meta(int(parts[2])))
             elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "details":
@@ -1166,6 +1644,43 @@ class _Handler(BaseHTTPRequestHandler):
             elif parts == ["api", "sync"]:
                 dry_run = "dry_run=1" in (urlparse(self.path).query or "")
                 self._json(200, self.app.sync(dry_run=dry_run))
+            elif parts == ["api", "playlists", "sync"]:
+                self._json(202, self.app.start_playlists_sync())
+            elif parts == ["api", "playlists"]:
+                data = self._body()
+                self._json(
+                    202,
+                    self.app.start_playlist_create(
+                        str(data.get("title") or ""),
+                        str(data.get("privacy") or "private"),
+                    ),
+                )
+            elif parts == ["api", "browser-queue"]:
+                data = self._body()
+                interval_val = 30 if data.get("interval_minutes") is None else data.get("interval_minutes")
+                self._json(
+                    200,
+                    self.app.enqueue_browser_queue(
+                        data.get("job_ids") or [],
+                        playlist_title=str(data.get("playlist_title") or ""),
+                        playlist_privacy=str(data.get("playlist_privacy") or "private"),
+                        video_privacy=str(data.get("video_privacy") or "private"),
+                        interval_minutes=interval_val,
+                        start=bool(data.get("start", True)),
+                    ),
+                )
+            elif parts == ["api", "browser-queue", "start"]:
+                data = self._body()
+                self._json(
+                    200,
+                    self.app.start_browser_queue(interval_minutes=data.get("interval_minutes")),
+                )
+            elif parts == ["api", "browser-queue", "pause"]:
+                self._json(200, self.app.pause_browser_queue())
+            elif parts == ["api", "browser-queue", "run-next"]:
+                self._json(200, self.app.run_next_browser_queue())
+            elif parts == ["api", "browser-queue", "clear"]:
+                self._json(200, self.app.clear_browser_queue())
             elif len(parts) == 4 and parts[:2] == ["api", "groups"] and parts[3] == "sync":
                 self._json(202, self.app.start_notebook_sync(unquote(parts[2])))
             elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "browser-upload":
@@ -1204,6 +1719,26 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             self._error(500, f"{type(e).__name__}: {e}")
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        parts = self._parts()
+        try:
+            if len(parts) == 3 and parts[:2] == ["api", "browser-queue"]:
+                try:
+                    item_id = int(parts[2])
+                except ValueError as exc:
+                    raise WebError("некоректний id запису черги") from exc
+                self._json(200, self.app.delete_browser_queue_item(item_id))
+            else:
+                self._error(404, "немає такого маршруту")
+        except Busy as e:
+            self._error(409, str(e))
+        except NotFound as e:
+            self._error(404, str(e))
+        except RuntimeError as e:
+            self._error(400, str(e))
+        except Exception as e:  # noqa: BLE001
+            self._error(500, f"{type(e).__name__}: {e}")
+
     def log_message(self, fmt: str, *args) -> None:  # тихіше в консолі
         return
 
@@ -1218,6 +1753,7 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765, open_browser: 
     try:
         server = make_server(app)
     except OSError as e:
+        app.shutdown()
         print(f"не вдалося відкрити {host}:{port}: {e}. Спробуйте інший --port")
         return 1
     url = f"http://{host}:{server.server_address[1]}/"
@@ -1229,6 +1765,7 @@ def serve(cfg: Config, host: str = "127.0.0.1", port: int = 8765, open_browser: 
     except KeyboardInterrupt:
         print("\nзупинено")
     finally:
+        app.shutdown()
         server.server_close()
     return 0
 
@@ -1370,6 +1907,25 @@ HTML = r"""<!doctype html>
   }
   select.privacy { background:var(--panel2); color:var(--text); border:1px solid var(--line);
            border-radius:8px; padding:7px 10px; font:inherit; font-size:13px; }
+  .bpl-panel { background:var(--panel); border:1px solid var(--line); border-radius:12px;
+               padding:14px 16px; margin-bottom:16px; display:flex; flex-direction:column; gap:10px; }
+  .bpl-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .bpl-head h2 { font-size:15px; margin:0; font-weight:650; }
+  .bpl-row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
+  .bpl-field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+  .bpl-field input, .bpl-field select { background:var(--panel2); color:var(--text); border:1px solid var(--line);
+           border-radius:8px; padding:7px 10px; font:inherit; font-size:13px; }
+  .bpl-btns { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .bpl-qbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding-top:8px;
+              border-top:1px dashed var(--line); }
+  .bpl-queue { display:flex; flex-direction:column; gap:6px; }
+  .bpl-qitem { display:flex; gap:8px; align-items:center; flex-wrap:wrap; background:var(--panel2);
+               border:1px solid var(--line); border-radius:8px; padding:7px 10px; font-size:13px; }
+  .bpl-qitem .qtitle { font-weight:600; }
+  .bpl-qitem .qerr { color:var(--err); font-size:12px; flex-basis:100%; }
+  .job-pick-label { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--accent);
+                    cursor:pointer; margin-left:auto; }
+  .job-pick { width:16px; height:16px; accent-color:var(--accent); cursor:pointer; }
 </style>
 </head>
 <body>
@@ -1384,6 +1940,62 @@ HTML = r"""<!doctype html>
   <button class="primary" id="scan">Сканувати inbox</button>
 </header>
 <main>
+  <section class="bpl-panel" id="bpl-panel">
+    <div class="bpl-head">
+      <h2>Плейлисти YouTube та черга через браузер</h2>
+      <span class="pill" id="bpl-status-pill">чергу не запущено</span>
+    </div>
+    <div class="bpl-row">
+      <label class="bpl-field">
+        <span>Існуючий плейлист</span>
+        <select id="pl-select"><option value="">— оберіть або введіть новий —</option></select>
+      </label>
+      <label class="bpl-field" style="flex:1;min-width:200px">
+        <span>Назва плейлиста (новий створиться через браузер)</span>
+        <input id="pl-name" type="text" placeholder="напр. Архітектура або Новий курс">
+      </label>
+      <label class="bpl-field">
+        <span>Приватність плейлиста</span>
+        <select id="pl-privacy">
+          <option value="private" selected>private (приватний)</option>
+          <option value="unlisted">unlisted (за посиланням)</option>
+          <option value="public">public (публічний)</option>
+        </select>
+      </label>
+      <div class="bpl-btns">
+        <button type="button" id="pl-sync-btn">Оновити з YouTube</button>
+        <button type="button" id="pl-create-btn">Створити плейлист</button>
+      </div>
+    </div>
+    <div class="bpl-row">
+      <label class="bpl-field">
+        <span>Приватність відео</span>
+        <select id="pl-video-privacy">
+          <option value="private" selected>private (приватне)</option>
+          <option value="unlisted">unlisted (за посиланням)</option>
+          <option value="public">public (публічне)</option>
+        </select>
+      </label>
+      <label class="bpl-field">
+        <span>Інтервал (хв)</span>
+        <input id="pl-interval" type="number" min="1" value="30" style="width:90px">
+      </label>
+      <div class="bpl-btns">
+        <button type="button" class="ghost" id="pl-select-ready">Обрати готові у групі</button>
+        <button type="button" class="ghost" id="pl-clear-sel">Зняти вибір</button>
+        <span class="pill" id="pl-selected-count">обрано: 0</span>
+        <button type="button" class="primary" id="pl-enqueue-btn">Завантажити в чергу (кожні 30 хв)</button>
+      </div>
+    </div>
+    <div class="bpl-qbar">
+      <span class="hint" id="bpl-next-info">Черга порожня</span>
+      <span class="spacer"></span>
+      <button type="button" id="bpl-toggle-btn">Продовжити</button>
+      <button type="button" id="bpl-run-next-btn">Запустити зараз</button>
+      <button type="button" class="ghost" id="bpl-clear-done-btn">Очистити завершені</button>
+    </div>
+    <div class="bpl-queue" id="browser-queue-list"></div>
+  </section>
   <div class="filters">
     <input id="q" type="search" placeholder="пошук за задачею, файлом або ноутбуком">
     <select id="st">
@@ -1447,6 +2059,10 @@ let activeRun = null;
 let syncPoll = null;
 let browserPoll = null;
 let detailsSeq = 0;
+let playlistsCache = [];
+let selectedJobIds = new Set();
+let queueState = {enabled: false, running: false, interval_minutes: 30, next_run_at: null, items: []};
+let queuePoll = null;
 
 function setBusy(on, text) {
   busyCount = Math.max(0, busyCount + (on ? 1 : -1));
@@ -1674,9 +2290,14 @@ function jobCard(j, showGroup = false) {
                  onclick="act(${j.id},'describe',true)">Перегенерувати опис</button>`
       : `<button title="створить транскрипт, якщо його немає, і згенерує опис, глави та метадані"
                  onclick="act(${j.id},'describe')">Згенерувати опис</button>`);
+  const canPick = j.status === "rendered" || j.status === "uploaded";
+  const picked = canPick && selectedJobIds.has(j.id);
+  const pickBox = canPick
+    ? `<label class="job-pick-label" title="Обрати для завантаження в плейлист"><input type="checkbox" class="job-pick" data-job-id="${j.id}" ${picked ? "checked" : ""}> у чергу</label>`
+    : "";
   return `<div class="job">
     <div class="top">${badge}<span class="title">${esc(j.title)}</span>
-      <span class="hint">${fmtDur(j.duration)}</span></div>
+      <span class="hint">${fmtDur(j.duration)}</span>${pickBox}</div>
     <div class="sub">#${j.id} · ${esc(j.audio)}${nb} · ${esc(j.status)}${yt}${flags ? " · " + flags : ""}</div>
     ${j.error ? `<div class="err">${esc(j.error)}</div>` : ""}
     <div class="meta-box">${thumb}<div>${preview}</div></div>
@@ -1779,8 +2400,7 @@ async function runSearch() {
 }
 async function afterChange() {
   jobsCache.clear();
-  await loadOverview();
-  await loadGroups();
+  await Promise.all([loadOverview(), loadGroups(), loadPlaylists(), loadBrowserQueue()]);
 }
 async function act(id, action, force = false) {
   setBusy(true, action === "render" ? "рендер… це може тривати кілька хвилин"
@@ -2090,6 +2710,217 @@ function syncFromUrl() {
   if (!key) { closeGroup({push: false}); return; }
   if (groupsByKey.has(key) && openKey !== key) openGroup(key, {push: false});
 }
+function updateSelectedCount() {
+  const el = document.getElementById("pl-selected-count");
+  if (el) el.textContent = `обрано: ${selectedJobIds.size}`;
+}
+function renderPlaylists() {
+  const sel = document.getElementById("pl-select");
+  if (!sel) return;
+  const cur = sel.value;
+  const opts = [`<option value="">— оберіть або введіть новий —</option>`];
+  for (const p of playlistsCache) {
+    const meta = [];
+    if (p.privacy) meta.push(p.privacy);
+    if (p.video_count !== null && p.video_count !== undefined) meta.push(`${p.video_count} відео`);
+    const suffix = meta.length ? ` (${meta.join(", ")})` : "";
+    opts.push(`<option value="${esc(p.title)}">${esc(p.title)}${esc(suffix)}</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  if (cur && playlistsCache.some(p => p.title === cur)) sel.value = cur;
+}
+async function loadPlaylists() {
+  try {
+    const data = await api("/api/playlists");
+    playlistsCache = data.playlists || [];
+    renderPlaylists();
+  } catch (e) { setLog([`Помилка плейлистів: ${e.message}`]); }
+}
+async function syncPlaylists() {
+  try {
+    await api("/api/playlists/sync", {method: "POST", body: "{}"});
+    setLog(["оновлюю список плейлистів через YouTube Studio…"]);
+    pollBrowser();
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+}
+async function createPlaylist() {
+  const title = document.getElementById("pl-name").value.trim();
+  const privacy = document.getElementById("pl-privacy").value || "private";
+  if (!title) { setLog(["вкажіть назву плейлиста"]); return; }
+  try {
+    await api("/api/playlists", {method: "POST", body: JSON.stringify({title, privacy})});
+    setLog([`створюю плейлист «${title}» (${privacy}) у браузері…`]);
+    pollBrowser();
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+}
+function fmtCountdown(iso) {
+  if (!iso) return "";
+  const sec = Math.max(0, Math.round((new Date(iso).getTime() - Date.now()) / 1000));
+  if (sec <= 0) return "зараз";
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+function renderQueue() {
+  const pill = document.getElementById("bpl-status-pill");
+  const info = document.getElementById("bpl-next-info");
+  const toggle = document.getElementById("bpl-toggle-btn");
+  const list = document.getElementById("browser-queue-list");
+  if (!list) return;
+  const items = queueState.items || [];
+  const pending = items.filter(i => i.status === "pending").length;
+  const running = items.filter(i => i.status === "running").length;
+  const done = items.filter(i => i.status === "done").length;
+  const interval = queueState.interval_minutes || 30;
+
+  if (pill) {
+    pill.textContent = queueState.running
+      ? "завантажує зараз…"
+      : (queueState.enabled ? `черга активна · кожні ${interval} хв` : "черга на паузі");
+  }
+  if (toggle) toggle.textContent = queueState.enabled ? "Пауза" : "Продовжити";
+  if (info) {
+    if (!items.length) info.textContent = "Черга порожня";
+    else if (queueState.running || running) info.textContent = `Завантажується відео… · у черзі ще ${pending}`;
+    else if (!queueState.enabled) info.textContent = `На паузі · очікує ${pending} · готово ${done}`;
+    else if (pending && queueState.next_run_at) {
+      info.textContent = `Наступне через ${fmtCountdown(queueState.next_run_at)} · очікує ${pending} · готово ${done}`;
+    } else if (pending) info.textContent = `Старт найближчої секунди · очікує ${pending}`;
+    else info.textContent = `Усе оброблено · готово ${done}`;
+  }
+  const stUa = {pending:"очікує", running:"завантаження…", done:"готово", error:"помилка", canceled:"скасовано"};
+  list.innerHTML = items.map(it => {
+    const title = it.job_title || `#${it.job_id}`;
+    const yt = it.url ? `<a href="${esc(it.url)}" target="_blank" style="color:var(--accent)">${esc(it.url)}</a>` : "";
+    const del = it.status !== "running"
+      ? `<button type="button" class="ghost danger" onclick="deleteQueueItem(${it.id})">✕</button>` : "";
+    return `<div class="bpl-qitem">
+      <span class="badge ${esc(it.status)}">${esc(stUa[it.status] || it.status)}</span>
+      <span class="qtitle">#${it.job_id} ${esc(title)}</span>
+      <span class="hint">→ «${esc(it.playlist_title)}» (відео: ${esc(it.video_privacy)}, плейлист: ${esc(it.playlist_privacy)})</span>
+      ${yt}
+      <span class="spacer"></span>
+      ${del}
+      ${it.error ? `<div class="qerr">${esc(it.error)}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+async function loadBrowserQueue() {
+  try {
+    const data = await api("/api/browser-queue");
+    queueState = data;
+    const intervalEl = document.getElementById("pl-interval");
+    if (intervalEl && document.activeElement !== intervalEl && data.interval_minutes) {
+      intervalEl.value = String(data.interval_minutes);
+    }
+    renderQueue();
+    if (data.running || (data.enabled && (data.items || []).some(i => i.status === "pending"))) {
+      ensureQueuePoll();
+    }
+  } catch {}
+}
+function ensureQueuePoll() {
+  if (queuePoll) return;
+  queuePoll = setInterval(async () => {
+    await loadBrowserQueue();
+    if (!queueState.running && (!queueState.enabled || !(queueState.items || []).some(i => i.status === "pending"))) {
+      clearInterval(queuePoll); queuePoll = null;
+      await afterChange();
+    }
+  }, 5000);
+}
+async function enqueueSelected() {
+  const title = document.getElementById("pl-name").value.trim();
+  const plPrivacy = document.getElementById("pl-privacy").value || "private";
+  const videoPrivacy = document.getElementById("pl-video-privacy").value || "private";
+  const interval = parseInt(document.getElementById("pl-interval").value || "30", 10) || 30;
+  const ids = Array.from(selectedJobIds);
+  if (!title) { setLog(["вкажіть або оберіть плейлист"]); return; }
+  if (!ids.length) { setLog(["поставте галочки на відео, які треба додати в чергу"]); return; }
+  try {
+    const data = await api("/api/browser-queue", {
+      method: "POST",
+      body: JSON.stringify({
+        job_ids: ids,
+        playlist_title: title,
+        playlist_privacy: plPrivacy,
+        video_privacy: videoPrivacy,
+        interval_minutes: interval,
+        start: true,
+      }),
+    });
+    ids.forEach(id => selectedJobIds.delete(id));
+    document.querySelectorAll(".job-pick").forEach(cb => { cb.checked = false; });
+    updateSelectedCount();
+    queueState = data.queue || queueState;
+    renderQueue();
+    ensureQueuePoll();
+    await loadPlaylists();
+    setLog([`додано в чергу (${data.added.length}) → «${title}», інтервал ${interval} хв`]);
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+}
+async function deleteQueueItem(id) {
+  try {
+    queueState = await api(`/api/browser-queue/${id}`, {method: "DELETE"});
+    renderQueue();
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+}
+document.getElementById("pl-select").addEventListener("change", e => {
+  const title = e.target.value;
+  if (!title) return;
+  document.getElementById("pl-name").value = title;
+  const found = playlistsCache.find(p => p.title === title);
+  if (found && found.privacy) document.getElementById("pl-privacy").value = found.privacy;
+});
+document.getElementById("pl-sync-btn").onclick = syncPlaylists;
+document.getElementById("pl-create-btn").onclick = createPlaylist;
+document.getElementById("pl-enqueue-btn").onclick = enqueueSelected;
+document.getElementById("pl-select-ready").onclick = () => {
+  document.querySelectorAll(".job-pick").forEach(cb => {
+    cb.checked = true;
+    selectedJobIds.add(Number(cb.dataset.jobId));
+  });
+  updateSelectedCount();
+};
+document.getElementById("pl-clear-sel").onclick = () => {
+  selectedJobIds.clear();
+  document.querySelectorAll(".job-pick").forEach(cb => { cb.checked = false; });
+  updateSelectedCount();
+};
+document.getElementById("bpl-toggle-btn").onclick = async () => {
+  try {
+    if (queueState.enabled) {
+      queueState = await api("/api/browser-queue/pause", {method: "POST", body: "{}"});
+    } else {
+      const interval = parseInt(document.getElementById("pl-interval").value || "30", 10) || 30;
+      queueState = await api("/api/browser-queue/start", {
+        method: "POST", body: JSON.stringify({interval_minutes: interval}),
+      });
+      ensureQueuePoll();
+    }
+    renderQueue();
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+};
+document.getElementById("bpl-run-next-btn").onclick = async () => {
+  try {
+    queueState = await api("/api/browser-queue/run-next", {method: "POST", body: "{}"});
+    renderQueue();
+    ensureQueuePoll();
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+};
+document.getElementById("bpl-clear-done-btn").onclick = async () => {
+  try {
+    queueState = await api("/api/browser-queue/clear", {method: "POST", body: "{}"});
+    renderQueue();
+  } catch (e) { setLog([`Помилка: ${e.message}`]); }
+};
+document.getElementById("jobs").addEventListener("change", e => {
+  const cb = e.target.closest(".job-pick");
+  if (!cb) return;
+  const id = Number(cb.dataset.jobId);
+  if (cb.checked) selectedJobIds.add(id);
+  else selectedJobIds.delete(id);
+  updateSelectedCount();
+});
 document.getElementById("jobs").addEventListener("click", e => {
   const sync = e.target.closest(".grp-sync");
   if (sync) { syncGroup(sync.dataset.sync); return; }
@@ -2117,13 +2948,14 @@ document.getElementById("toggle-log").onclick = () => document.getElementById("l
 async function init() {
   const fromUrl = new URLSearchParams(location.search).get("group");
   if (fromUrl) openKey = fromUrl;
-  await Promise.all([loadOverview(), loadGroups()]);
+  await Promise.all([loadOverview(), loadGroups(), loadPlaylists(), loadBrowserQueue()]);
   if (overview.sync) activeRun = overview.sync;
   maybeResumeSync();
   maybeResumeBrowser();
 }
 init();
 setInterval(loadOverview, 15000);
+setInterval(() => { if (queueState.enabled && queueState.next_run_at) renderQueue(); }, 1000);
 
 </script>
 </body>

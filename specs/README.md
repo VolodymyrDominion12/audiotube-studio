@@ -62,6 +62,7 @@ draft → approved → in-progress → implemented
 | 020 | [Повторне завантаження видалених аудіо](020-sync-restore-deleted/spec.md) | implemented | `sync.py`, `db.py`, `cli.py` |
 | 021 | [Картка відео: статус субтитрів і опису з попапом](021-webui-job-details/spec.md) | implemented | `webui.py` |
 | 022 | [Виключення ноутбуків зі синхронізації](022-notebook-exclusions/spec.md) | implemented | `config.py`, `sync.py`, `cli.py`, `webui.py` |
+| 023 | [Плейлисти та відкладена браузерна черга (30 хв)](023-browser-playlists-queue/spec.md) | implemented | `browser_publish.py`, `db.py`, `webui.py` |
 
 Спеки 001–004 написані **після** коду (reverse-engineered): вони фіксують поточну поведінку
 як контракт, щоб подальші зміни не ламали її непомітно.
