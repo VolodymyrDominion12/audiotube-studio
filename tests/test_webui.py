@@ -714,8 +714,35 @@ class NotebooksWebTests(unittest.TestCase):
             'id="q"', 'id="st"', 'id="jobs"', 'id="counts"',
             'class="grp-head"', 'class="grp-body"', 'data-sync=',
             "/api/overview", "/api/groups/", "syncGroup", "Прогрес",
+            "grp-id", "grp-nblink", "shortId",
         ):
             self.assertIn(marker, html)
+
+    def test_duplicate_notebook_titles_flag_and_markup(self):
+        """Ноутбуки з однаковою назвою отримують duplicate_title=True та short_id в API."""
+        with Database(self.cfg.db_path) as db:
+            db.save_notebook("38bc2d42-7c87-4ef6-947b-0a0c354b2f9a", "Пардо", "pardo", "https://example.com/1", 1)
+            db.save_notebook("fc4ea31f-cb40-43f8-a25f-73c27b78d4cb", " пардо ", "pardo-fc4ea3", "https://example.com/2", 1)
+            db.save_notebook("11111111-2222-3333-4444-555555555555", "Унікальний", "unikalnyi", "https://example.com/3", 1)
+
+        groups = {g["key"]: g for g in self.get_json("/api/groups")["groups"]}
+        self.assertTrue(groups["38bc2d42-7c87-4ef6-947b-0a0c354b2f9a"]["duplicate_title"])
+        self.assertEqual(groups["38bc2d42-7c87-4ef6-947b-0a0c354b2f9a"]["short_id"], "38bc2d")
+        self.assertTrue(groups["fc4ea31f-cb40-43f8-a25f-73c27b78d4cb"]["duplicate_title"])
+        self.assertEqual(groups["fc4ea31f-cb40-43f8-a25f-73c27b78d4cb"]["short_id"], "fc4ea3")
+        self.assertFalse(groups["11111111-2222-3333-4444-555555555555"]["duplicate_title"])
+
+        nbs = {n["id"]: n for n in self.get_json("/api/notebooks")["notebooks"]}
+        self.assertTrue(nbs["38bc2d42-7c87-4ef6-947b-0a0c354b2f9a"]["duplicate_title"])
+        self.assertEqual(nbs["38bc2d42-7c87-4ef6-947b-0a0c354b2f9a"]["short_id"], "38bc2d")
+        self.assertTrue(nbs["fc4ea31f-cb40-43f8-a25f-73c27b78d4cb"]["duplicate_title"])
+        self.assertEqual(nbs["fc4ea31f-cb40-43f8-a25f-73c27b78d4cb"]["short_id"], "fc4ea3")
+        self.assertFalse(nbs["11111111-2222-3333-4444-555555555555"]["duplicate_title"])
+
+        _, nb_html, _ = self.request("/notebooks")
+        nb_text = nb_html.decode("utf-8")
+        for marker in ("nb-id", "nb-nblink", "shortId"):
+            self.assertIn(marker, nb_text)
 
 
 class FakeYT:

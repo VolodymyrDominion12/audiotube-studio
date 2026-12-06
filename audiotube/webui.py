@@ -17,6 +17,7 @@ import mimetypes
 import sqlite3
 import threading
 import webbrowser
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,7 +34,7 @@ from audiotube.media import has_ffmpeg
 from audiotube.metadata import MetadataError, VideoMeta, dump_sidecar, load_meta, sidecar_path
 from audiotube.notebooklm import Adapter
 from audiotube.pipeline import STATUS_ORDER, Pipeline
-from audiotube.sync import SyncReport, SyncService
+from audiotube.sync import SyncReport, SyncService, _short_id
 from audiotube.transcribe import SUBTITLES_NAME, TRANSCRIPT_NAME
 from audiotube.transcript import Transcript
 
@@ -826,7 +827,9 @@ class WebApp:
         return {
             "key": nb["id"] if nb else "__none__",
             "id": nb["id"] if nb else None,
+            "short_id": _short_id(nb["id"]) if nb else None,
             "title": nb["title"] if nb else "Без ноутбука",
+            "duplicate_title": False,
             "slug": nb["slug"] if nb else None,
             "url": nb["url"] if nb else None,
             "synced_at": nb["synced_at"] if nb else None,
@@ -867,7 +870,11 @@ class WebApp:
             mapping = db.job_notebooks()
             deleted = db.audio_deleted_job_ids()
 
+        title_counts = Counter((nb["title"] or "").strip().casefold() for nb in notebooks)
         by_id = {nb["id"]: self._blank_group(nb) for nb in notebooks}
+        for nb in notebooks:
+            norm = (nb["title"] or "").strip().casefold()
+            by_id[nb["id"]]["duplicate_title"] = title_counts[norm] > 1
         unassigned = self._blank_group(None)
         for job in jobs:
             nb_id, _ = mapping.get(job.id, (None, None))
@@ -1170,7 +1177,14 @@ class WebApp:
             rows = db.notebook_stats()
         keys = ("id", "title", "slug", "url", "sources", "synced_at",
                 "downloaded", "missing", "deleted", "published", "errors", "queued")
-        return {"ok": True, "notebooks": [{k: r[k] for k in keys} for r in rows]}
+        title_counts = Counter((r["title"] or "").strip().casefold() for r in rows)
+        items = []
+        for r in rows:
+            item = {k: r[k] for k in keys}
+            item["short_id"] = _short_id(r["id"])
+            item["duplicate_title"] = title_counts[(r["title"] or "").strip().casefold()] > 1
+            items.append(item)
+        return {"ok": True, "notebooks": items}
 
     def notebook(self, notebook_id: str) -> dict:
         """WEB-R2: перекази одного ноутбука."""
@@ -1876,8 +1890,13 @@ HTML = r"""<!doctype html>
   .chev { color:var(--muted); font-size:11px; line-height:20px; transition:transform .15s ease; }
   .grp.open .chev { transform:rotate(90deg); }
   .grp-main { flex:1; min-width:0; }
-  .grp-title { display:block; font-weight:600; font-size:14.5px; line-height:1.3;
-               overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .grp-title { display:flex; align-items:center; gap:7px; min-width:0; font-weight:600; font-size:14.5px; line-height:1.3; }
+  .grp-title-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .grp-id { flex:none; font:11px/1.2 ui-monospace, monospace; color:var(--muted); background:var(--panel2);
+            border:1px solid var(--line); border-radius:6px; padding:1px 6px; }
+  .grp-nblink { flex:none; align-self:center; color:var(--accent); font-size:12px; text-decoration:none;
+                white-space:nowrap; padding:6px 4px 6px 8px; }
+  .grp-nblink:hover { text-decoration:underline; }
   .grp-meta { display:block; margin-top:3px; color:var(--muted); font-size:12px; line-height:1.5; }
   .grp-meta b { color:var(--text); font-weight:600; font-variant-numeric:tabular-nums; }
   .grp-meta .warn b { color:var(--warn); }
@@ -1902,7 +1921,9 @@ HTML = r"""<!doctype html>
   @media (max-width:640px) {
     .grp-row { flex-wrap:wrap; }
     .grp-sync { margin:0 14px 12px 34px; }
-    .grp-title { white-space:normal; }
+    .grp-nblink { margin:0 0 12px 34px; padding:0; }
+    .grp-title { flex-wrap:wrap; }
+    .grp-title-text { white-space:normal; }
     .grp-syncdate { margin-left:20px; }
   }
   select.privacy { background:var(--panel2); color:var(--text); border:1px solid var(--line);
@@ -2139,9 +2160,21 @@ function groupMeta(g) {
   if (g.audio_deleted) bits.push(`<span class="warn"><b>${g.audio_deleted}</b> без аудіо</span>`);
   return bits.join(" · ");
 }
+function shortId(id) {
+  const s = String(id || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 6).toLowerCase();
+  return s || "";
+}
 function groupHtml(g) {
   const key = esc(g.key);
   const safe = key.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const sid = g.short_id || shortId(g.id);
+  const isDup = !!g.duplicate_title;
+  const idTag = (isDup && sid)
+    ? `<span class="grp-id" title="ID ноутбука: ${esc(g.id || "")}">#${esc(sid)}</span>`
+    : "";
+  const nbLink = (isDup && g.url)
+    ? `<a class="grp-nblink" href="${esc(g.url)}" target="_blank" rel="noreferrer" title="Відкрити ноутбук у NotebookLM">NotebookLM ↗</a>`
+    : "";
   const sync = g.can_sync
     ? `<button class="grp-sync" type="button" data-sync="${key}">Синк + відео</button>`
     : `<span class="hint" style="align-self:center;margin:0 12px">без NotebookLM</span>`;
@@ -2151,11 +2184,12 @@ function groupHtml(g) {
       <button class="grp-head" type="button" aria-expanded="false" aria-controls="grp-body-${safe}">
         <span class="chev" aria-hidden="true">▶</span>
         <span class="grp-main">
-          <span class="grp-title">${esc(g.title)}</span>
+          <span class="grp-title"><span class="grp-title-text">${esc(g.title)}</span>${idTag}</span>
           <span class="grp-meta">${groupMeta(g)}</span>
         </span>
         <span class="grp-syncdate" title="${esc(g.synced_at || "")}">${syncDate}</span>
       </button>
+      ${nbLink}
       ${sync}
     </div>
     <div class="grp-body" id="grp-body-${safe}" role="region" hidden></div>
@@ -2690,7 +2724,9 @@ async function syncGroup(key) {
   }
   const g = groupsByKey.get(key);
   if (!g || !g.can_sync) return;
-  if (!confirm(`Синхронізувати «${g.title}»?\n\n` +
+  const sid = g.short_id || shortId(g.id);
+  const label = g.duplicate_title && sid ? `«${g.title}» (#${sid})` : `«${g.title}»`;
+  if (!confirm(`Синхронізувати ${label}?\n\n` +
                "Завантажаться нові аудіо цього ноутбука, потім відрендеряться відео " +
                "для незавершених задач. Публікації на YouTube не буде. Це може тривати.")) return;
   openGroup(key, {push: true});
@@ -3040,15 +3076,21 @@ NOTEBOOKS_HTML = r"""<!doctype html>
   .nb-list { display:flex; flex-direction:column; gap:8px; }
   .nb { background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; }
   .nb.hidden { display:none; }
-  .nb-head { width:100%; display:flex; gap:10px; align-items:flex-start; background:none; border:0;
+  .nb-row { display:flex; align-items:stretch; }
+  .nb-head { flex:1; min-width:0; display:flex; gap:10px; align-items:flex-start; background:none; border:0;
              border-radius:0; padding:11px 14px; color:inherit; text-align:left; font:inherit; cursor:pointer; }
   .nb-head:hover { background:var(--panel2); }
   .nb-head:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .chev { color:var(--muted); font-size:11px; line-height:20px; transition:transform .15s ease; }
   .nb.open .chev { transform:rotate(90deg); }
   .nb-main { flex:1; min-width:0; }
-  .nb-title { display:block; font-weight:600; font-size:14.5px; line-height:1.3;
-              overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .nb-title { display:flex; align-items:center; gap:7px; min-width:0; font-weight:600; font-size:14.5px; line-height:1.3; }
+  .nb-title-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .nb-id { flex:none; font:11px/1.2 ui-monospace, monospace; color:var(--muted); background:var(--panel2);
+           border:1px solid var(--line); border-radius:6px; padding:1px 6px; }
+  .nb-nblink { flex:none; align-self:center; color:var(--accent); font-size:12px; text-decoration:none;
+               white-space:nowrap; padding:6px 12px 6px 4px; }
+  .nb-nblink:hover { text-decoration:underline; }
   .nb-meta { display:block; margin-top:3px; color:var(--muted); font-size:12px; line-height:1.5; }
   .nb-meta .cnt b { color:var(--text); font-weight:600; font-variant-numeric:tabular-nums; }
   .nb-meta .cnt.ok b { color:var(--ok); }
@@ -3062,9 +3104,12 @@ NOTEBOOKS_HTML = r"""<!doctype html>
   .nb-body table { background:transparent; }
   .nb-body .empty { padding:22px 0; }
   @media (max-width:640px) {
+    .nb-row { flex-wrap:wrap; }
     .nb-head { flex-wrap:wrap; }
-    .nb-title { white-space:normal; }
+    .nb-title { flex-wrap:wrap; }
+    .nb-title-text { white-space:normal; }
     .nb-sync { margin-left:20px; }
+    .nb-nblink { margin:0 14px 10px 34px; padding:0; }
   }
   #log { margin-top:18px; background:#0b0f13; border:1px solid var(--line); border-radius:10px;
          font:12px/1.5 ui-monospace, monospace; padding:10px 14px; color:#a9bccd; white-space:pre-wrap; display:none; }
@@ -3167,28 +3212,45 @@ function counters(n) {
   if (n.deleted) bits.push(`<span class="cnt warn"><b>${n.deleted}</b> без аудіо</span>`);
   return bits.join(" · ");
 }
+function shortId(id) {
+  const s = String(id || "").replace(/[^a-zA-Z0-9]/g, "").slice(0, 6).toLowerCase();
+  return s || "";
+}
 function rowHtml(n) {
   const id = esc(n.id);
+  const sid = n.short_id || shortId(n.id);
+  const isDup = !!n.duplicate_title;
+  const idTag = (isDup && sid)
+    ? `<span class="nb-id" title="ID ноутбука: ${id}">#${esc(sid)}</span>`
+    : "";
+  const nbLink = (isDup && n.url)
+    ? `<a class="nb-nblink" href="${esc(n.url)}" target="_blank" rel="noreferrer" title="Відкрити ноутбук у NotebookLM">NotebookLM ↗</a>`
+    : "";
   return `<div class="nb" data-id="${id}">
-    <button class="nb-head" type="button" id="nb-head-${id}" aria-expanded="false"
-            aria-controls="nb-body-${id}">
-      <span class="chev" aria-hidden="true">▶</span>
-      <span class="nb-main">
-        <span class="nb-title">${esc(n.title)}</span>
-        <span class="nb-meta">${counters(n)}</span>
-      </span>
-      <span class="nb-sync" title="${esc(n.synced_at || "")}">${fmtDate(n.synced_at)}</span>
-    </button>
+    <div class="nb-row">
+      <button class="nb-head" type="button" id="nb-head-${id}" aria-expanded="false"
+              aria-controls="nb-body-${id}">
+        <span class="chev" aria-hidden="true">▶</span>
+        <span class="nb-main">
+          <span class="nb-title"><span class="nb-title-text">${esc(n.title)}</span>${idTag}</span>
+          <span class="nb-meta">${counters(n)}</span>
+        </span>
+        <span class="nb-sync" title="${esc(n.synced_at || "")}">${fmtDate(n.synced_at)}</span>
+      </button>
+      ${nbLink}
+    </div>
     <div class="nb-body" id="nb-body-${id}" role="region" aria-labelledby="nb-head-${id}" hidden></div>
   </div>`;
 }
 function itemsHtml(data) {
   const nb = data.notebook || {};
+  const sid = nb.id ? shortId(nb.id) : "";
+  const idBadge = sid ? `<span class="nb-id" title="ID ноутбука: ${esc(nb.id)}">#${esc(sid)}</span>` : "";
   const link = nb.url
     ? `<a href="${esc(nb.url)}" target="_blank" rel="noreferrer">відкрити в NotebookLM</a>` : "";
   const count = `<b>${data.items.length}</b> ${plural(data.items.length, "переказ", "перекази", "переказів")}`;
   if (!data.items.length) {
-    return `<div class="nb-body-head"><span>${count}</span><span class="spacer"></span>${link}</div>
+    return `<div class="nb-body-head"><span>${count}</span>${idBadge}<span class="spacer"></span>${link}</div>
       <div class="empty">Переказів ще немає.</div>`;
   }
   const rows = data.items.map(i => {
@@ -3209,7 +3271,7 @@ function itemsHtml(data) {
       <td class="bad">${esc(i.error || "")}</td>
     </tr>`;
   }).join("");
-  return `<div class="nb-body-head"><span>${count}</span><span class="spacer"></span>${link}</div>
+  return `<div class="nb-body-head"><span>${count}</span>${idBadge}<span class="spacer"></span>${link}</div>
     <div class="table-wrap"><table>
       <tr><th>Переказ</th><th>Тривалість</th><th>Задача</th><th>YouTube</th><th>Помилка</th></tr>
       ${rows}</table></div>`;
