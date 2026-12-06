@@ -1686,6 +1686,19 @@ class PlaywrightStudio:
 
         found = self._check_playlist_item(picker, clean_title)
         if not found:
+            search_box = picker.locator('input#search-input, input[type="search"]').first
+            try:
+                if search_box.count() and search_box.is_visible():
+                    search_box.fill(clean_title)
+                    time.sleep(0.6)
+                    found = self._check_playlist_item(picker, clean_title)
+                    if not found:
+                        search_box.fill("")
+                        time.sleep(0.3)
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not found:
             new_btn = picker.locator(".new-playlist-button, #new-playlist-button").first
             if new_btn.count() and new_btn.is_visible():
                 new_btn.click(timeout=4_000)
@@ -1700,6 +1713,17 @@ class PlaywrightStudio:
                 "ytcp-playlist-creation-dialog ytcp-dialog tp-yt-paper-dialog, "
                 "ytcp-playlist-creation-dialog tp-yt-paper-dialog.ytcp-dialog"
             ).first
+            if not (creation.count() and creation.is_visible()):
+                menu_item = self.page.locator(
+                    'tp-yt-paper-item[test-id="new_playlist"], tp-yt-paper-item[test-id="new-playlist"]'
+                ).first
+                if menu_item.count() and menu_item.is_visible():
+                    menu_item.click(timeout=4_000)
+                else:
+                    self._click_text(
+                        ("Новий список відтворення", "Новий плейлист", "New playlist"),
+                        timeout=5,
+                    )
             creation.wait_for(state="visible", timeout=10_000)
             title_box = creation.locator(
                 '#title-textarea #textbox, [aria-label*="назв" i], [aria-label*="title" i], '
@@ -1713,7 +1737,16 @@ class PlaywrightStudio:
                 create_btn.click(timeout=4_000)
             else:
                 self._click_text(("Створити", "Create"), scope=creation, timeout=5)
-            time.sleep(1.0)
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                self._ensure_open("очікування створення плейлиста")
+                try:
+                    if not creation.is_visible():
+                        break
+                except Exception:  # noqa: BLE001
+                    break
+                time.sleep(0.3)
+            time.sleep(0.5)
             self._check_playlist_item(picker, clean_title, only_if_unchecked=True)
             self.log(f"створено плейлист «{clean_title}» ({privacy})")
 
@@ -1726,10 +1759,30 @@ class PlaywrightStudio:
         self.log(f"додано в плейлист «{clean_title}»")
         return True
 
+    @staticmethod
+    def _is_checkbox_checked(item) -> bool:
+        try:
+            if item.get_attribute("aria-checked") == "true":
+                return True
+            if item.get_attribute("checked") is not None:
+                return True
+            lit = item.locator("ytcp-checkbox-lit").first
+            if lit.count():
+                if lit.get_attribute("aria-checked") == "true" or lit.get_attribute("checked") is not None:
+                    return True
+            inp = item.locator('input[type="checkbox"]').first
+            if inp.count() and inp.is_checked():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     def _check_playlist_item(self, picker, title: str, *, only_if_unchecked: bool = False) -> bool:
         needle = title.strip().lower()
-        items = picker.locator("ytcp-checkbox-lit, tp-yt-paper-checkbox, li")
-        for idx in range(min(items.count(), 100)):
+        items = picker.locator("ytcp-checkbox-group label.ytcp-checkbox-label, ytcp-checkbox-group label")
+        if not items.count():
+            items = picker.locator("ytcp-checkbox-lit, tp-yt-paper-checkbox, li")
+        for idx in range(min(items.count(), 200)):
             item = items.nth(idx)
             try:
                 text = (item.inner_text() or "").strip().lower()
@@ -1737,8 +1790,11 @@ class PlaywrightStudio:
                 continue
             if text != needle and needle not in text.splitlines():
                 continue
-            checked = item.get_attribute("aria-checked")
-            if checked != "true":
+            if not self._is_checkbox_checked(item):
+                try:
+                    item.scroll_into_view_if_needed(timeout=2_000)
+                except Exception:  # noqa: BLE001
+                    pass
                 item.click(timeout=3_000)
             elif not only_if_unchecked:
                 pass

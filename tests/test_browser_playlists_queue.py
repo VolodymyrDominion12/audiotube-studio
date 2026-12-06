@@ -597,16 +597,27 @@ class _FakeLocator:
 
 
 class _FakeElement:
-    def __init__(self, text="", attrs=None, children=None):
+    def __init__(self, text="", attrs=None, children=None, checked=False):
         self._text = text
         self._attrs = dict(attrs or {})
         self._children = dict(children or {})
+        self._checked = checked
+        self.clicks = 0
 
     def inner_text(self):
         return self._text
 
     def get_attribute(self, name):
         return self._attrs.get(name)
+
+    def is_checked(self):
+        return self._checked
+
+    def scroll_into_view_if_needed(self, timeout=None):
+        pass
+
+    def click(self, timeout=None):
+        self.clicks += 1
 
     def count(self):
         return 1
@@ -652,6 +663,36 @@ class PlaywrightStudioPlaylistParsingTests(unittest.TestCase):
         self.assertEqual(items[0]["title"], "Дата майнінг — розбір")
         self.assertEqual(items[0]["privacy"], "public")
         self.assertEqual(items[0]["video_count"], 5)
+
+    def test_check_playlist_item_uses_checkbox_group_labels_and_checked_attr(self):
+        """_check_playlist_item бере текст із label.ytcp-checkbox-label і не знімає вже поставлену галочку."""
+        checked_lit = _FakeElement("", attrs={"checked": ""})
+        unchecked_lit = _FakeElement("", attrs={})
+        already_checked_lbl = _FakeElement(
+            "Мікросервіси — розбір",
+            children={"ytcp-checkbox-lit": [checked_lit]},
+        )
+        unchecked_lbl = _FakeElement(
+            "Новий плейлист",
+            children={"ytcp-checkbox-lit": [unchecked_lit]},
+        )
+        picker = _FakeElement(
+            children={
+                "ytcp-checkbox-group label.ytcp-checkbox-label, ytcp-checkbox-group label": [
+                    already_checked_lbl,
+                    unchecked_lbl,
+                ],
+            },
+        )
+        studio = object.__new__(PlaywrightStudio)
+
+        self.assertTrue(studio._check_playlist_item(picker, "Мікросервіси — розбір"))
+        self.assertEqual(already_checked_lbl.clicks, 0)
+
+        self.assertTrue(studio._check_playlist_item(picker, "Новий плейлист"))
+        self.assertEqual(unchecked_lbl.clicks, 1)
+
+        self.assertFalse(studio._check_playlist_item(picker, "Неіснуючий"))
 
 
 if __name__ == "__main__":
