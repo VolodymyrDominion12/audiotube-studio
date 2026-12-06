@@ -581,5 +581,78 @@ class BrowserPlaylistsAndQueueTests(BrowserPlaylistsQueueBase):
         self.assertFalse(json.loads(body)["enabled"])
 
 
+class _FakeLocator:
+    def __init__(self, items):
+        self._items = items
+
+    def count(self):
+        return len(self._items)
+
+    def nth(self, idx):
+        return self._items[idx]
+
+    @property
+    def first(self):
+        return self._items[0] if self._items else _FakeElement()
+
+
+class _FakeElement:
+    def __init__(self, text="", attrs=None, children=None):
+        self._text = text
+        self._attrs = dict(attrs or {})
+        self._children = dict(children or {})
+
+    def inner_text(self):
+        return self._text
+
+    def get_attribute(self, name):
+        return self._attrs.get(name)
+
+    def count(self):
+        return 1
+
+    def locator(self, selector):
+        return _FakeLocator(self._children.get(selector, []))
+
+
+class PlaywrightStudioPlaylistParsingTests(unittest.TestCase):
+    def test_parse_privacy_text_ukrainian_and_english(self):
+        """BPL-R4: «Не для всіх» не плутається з «Для всіх», підтримуються укр/англ підписи."""
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Для всіх"), "public")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Не для всіх"), "unlisted")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("За посиланням"), "unlisted")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Приватний"), "private")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Приватне"), "private")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Public"), "public")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Unlisted"), "unlisted")
+        self.assertEqual(PlaywrightStudio._parse_privacy_text("Private"), "private")
+
+    def test_collect_playlist_rows_skips_numeric_thumbnail_link(self):
+        """BPL-R4: рядок із цифрою кількості відео на обкладинці бере реальну назву плейлиста."""
+        thumb_link = _FakeElement("5", attrs={"href": "/playlist/PLUdEDPY1BRyk/edit"})
+        title_link = _FakeElement("Дата майнінг — розбір", attrs={"href": "/playlist/PLUdEDPY1BRyk/edit"})
+        row = _FakeElement(
+            text="5\nДата майнінг — розбір\nОпис\nСписок відтворення\nДля всіх\n1 груд. 2026 р.\n5\n120",
+            children={
+                'a[href*="/playlist/"], a[href*="list="]': [thumb_link, title_link],
+                'a[href*="/playlist/"]': [thumb_link, title_link],
+            },
+        )
+        fake_page = mock.MagicMock()
+        fake_page.locator.side_effect = lambda sel: _FakeLocator([row]) if sel == "ytcp-playlist-row" else _FakeLocator([])
+
+        studio = object.__new__(PlaywrightStudio)
+        studio.session = mock.MagicMock(page=fake_page)
+
+        items = []
+        seen = set()
+        studio._collect_playlist_rows(items, seen)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["id"], "PLUdEDPY1BRyk")
+        self.assertEqual(items[0]["title"], "Дата майнінг — розбір")
+        self.assertEqual(items[0]["privacy"], "public")
+        self.assertEqual(items[0]["video_count"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

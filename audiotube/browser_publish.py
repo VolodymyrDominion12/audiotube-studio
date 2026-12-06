@@ -40,9 +40,9 @@ PRIVACY_TEXT = {
     "private": ("Приватний", "Private"),
 }
 PLAYLIST_PRIVACY_TEXT = {
-    "public": ("Публічний", "Відкритий", "Усі", "Public"),
+    "public": ("Для всіх", "Публічний", "Відкритий", "Public"),
     "unlisted": ("Не для всіх", "За посиланням", "Unlisted"),
-    "private": ("Приватний", "Private"),
+    "private": ("Приватний", "Приватне", "Private"),
 }
 
 VIDEO_ID_PATTERNS = (
@@ -1393,47 +1393,59 @@ class PlaywrightStudio:
     # --- плейлисти (spec 023) ---------------------------------------------
     def _goto_playlists(self) -> None:
         self._ensure_open("переходу до плейлистів")
+        tab = self.page.locator("#playlist-list-tab").first
+        try:
+            if tab.count() and tab.is_visible():
+                tab.click(timeout=5_000)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+
         if self._channel_id:
             self.page.goto(
-                f"{STUDIO_URL}channel/{self._channel_id}/playlists",
+                f"{STUDIO_URL}channel/{self._channel_id}/content/playlists?filter=%5B%5D",
                 wait_until="domcontentloaded",
                 timeout=90_000,
             )
             self.session.dismiss_consent()
-            return
+            time.sleep(1.5)
+            body_text = ""
+            try:
+                body_text = (self.page.locator("body").inner_text() or "").lower()
+            except Exception:  # noqa: BLE001
+                pass
+            if "сталася помилка" not in body_text and "something went wrong" not in body_text:
+                return
+
         self.session.goto_studio()
-        link = self.page.locator('a[href*="/playlists"], #menu-item-2').first
-        if link.count() and link.is_visible():
-            link.click(timeout=5_000)
+        content_nav = self.page.locator("#menu-item-1").first
+        if content_nav.count() and content_nav.is_visible():
+            content_nav.click(timeout=10_000)
+        else:
+            self._click_text(("Контент", "Content"), timeout=8)
+        tab = self.page.locator("#playlist-list-tab").first
+        try:
+            tab.wait_for(state="visible", timeout=15_000)
+            tab.click(timeout=5_000)
             return
-        if not self._click_text(("Плейлисти", "Playlists"), timeout=8):
-            raise BrowserError("не вдалося відкрити розділ «Плейлисти» у Studio")
+        except Exception:  # noqa: BLE001
+            pass
+        if not self._click_text(("Списки відтворення", "Плейлисти", "Playlists"), timeout=8):
+            raise BrowserError("не вдалося відкрити розділ «Списки відтворення» у Studio")
 
     @staticmethod
     def _parse_privacy_text(text: str) -> str:
         low = (text or "").lower()
-        if any(m in low for m in ("приват", "private")):
-            return "private"
+        # «не для всіх» містить «для всіх», тому перевіряємо першим
         if any(m in low for m in ("не для всіх", "за посиланням", "unlisted")):
             return "unlisted"
-        if any(m in low for m in ("публіч", "відкрит", "public")):
+        if any(m in low for m in ("приват", "private")):
+            return "private"
+        if any(m in low for m in ("для всіх", "публіч", "відкрит", "public")):
             return "public"
         return "private"
 
-    def list_playlists(self) -> list[dict]:
-        """Зчитує наявні плейлисти каналу зі сторінки Studio (spec 023, BPL-R4)."""
-        self._goto_playlists()
-        try:
-            self.page.wait_for_selector(
-                'ytcp-playlist-row, ytcp-playlist-table, a[href*="/playlist/"], ytcp-empty-state',
-                timeout=20_000,
-            )
-        except Exception:  # noqa: BLE001 — порожній список або повільне завантаження
-            pass
-        time.sleep(0.8)
-
-        items: list[dict] = []
-        seen: set[str] = set()
+    def _collect_playlist_rows(self, items: list[dict], seen: set[str]) -> None:
         rows = self.page.locator("ytcp-playlist-row")
         count = rows.count()
         for idx in range(min(count, 100)):
@@ -1445,37 +1457,88 @@ class PlaywrightStudio:
             link = row.locator('a[href*="/playlist/"], a[href*="list="]').first
             href = link.get_attribute("href") if link.count() else None
             pl_id = playlist_id_from(href or "")
+
             title = ""
-            for sel in ("#playlist-title", ".playlist-title", 'a[href*="/playlist/"]', "h3"):
+            for sel in ("#playlist-title", ".playlist-title", "h3"):
                 loc = row.locator(sel).first
                 try:
                     if loc.count():
-                        title = (loc.inner_text() or "").strip()
-                        if title:
+                        cand = (loc.inner_text() or "").strip()
+                        if cand and not cand.isdigit():
+                            title = cand
                             break
                 except Exception:  # noqa: BLE001
                     continue
-            if not title and raw_text:
-                title = raw_text.splitlines()[0].strip()
+
+            if not title:
+                pl_links = row.locator('a[href*="/playlist/"]')
+                for lidx in range(min(pl_links.count(), 10)):
+                    try:
+                        cand = (pl_links.nth(lidx).inner_text() or "").strip()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if cand and not cand.isdigit():
+                        title = cand
+                        break
+
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            if not title:
+                for ln in lines:
+                    if not ln.isdigit():
+                        title = ln
+                        break
             if not title:
                 continue
+
             key = pl_id or title.lower()
             if key in seen:
                 continue
             seen.add(key)
+
             video_count = None
-            m_cnt = re.search(r"\b(\d+)\b", raw_text.splitlines()[-1] if raw_text else "")
-            if m_cnt:
-                try:
-                    video_count = int(m_cnt.group(1))
-                except ValueError:
-                    video_count = None
+            if lines and lines[0].isdigit():
+                video_count = int(lines[0])
+            elif len(lines) >= 2 and lines[-2].isdigit():
+                video_count = int(lines[-2])
             items.append({
                 "id": pl_id,
                 "title": title,
                 "privacy": self._parse_privacy_text(raw_text),
                 "video_count": video_count,
             })
+
+    def list_playlists(self) -> list[dict]:
+        """Зчитує наявні плейлисти каналу зі сторінки Studio (spec 023, BPL-R4)."""
+        self._goto_playlists()
+        try:
+            self.page.wait_for_selector(
+                'ytcp-playlist-row, ytcp-playlist-section-content, a[href*="/playlist/"], ytcp-empty-state',
+                timeout=20_000,
+            )
+        except Exception:  # noqa: BLE001 — порожній список або повільне завантаження
+            pass
+        time.sleep(0.8)
+
+        items: list[dict] = []
+        seen: set[str] = set()
+        for _ in range(5):
+            before = len(items)
+            self._collect_playlist_rows(items, seen)
+            next_btn = self.page.locator("#navigate-after").first
+            try:
+                if (
+                    len(items) > before
+                    and next_btn.count()
+                    and next_btn.is_visible()
+                    and not next_btn.is_disabled()
+                    and next_btn.get_attribute("aria-disabled") != "true"
+                ):
+                    next_btn.click(timeout=4_000)
+                    time.sleep(1.0)
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            break
 
         if not items:
             links = self.page.locator('a[href*="/playlist/"]')
@@ -1487,7 +1550,7 @@ class PlaywrightStudio:
                 except Exception:  # noqa: BLE001
                     continue
                 pl_id = playlist_id_from(href)
-                if not title or not pl_id or pl_id in seen:
+                if not title or title.isdigit() or not pl_id or pl_id in seen:
                     continue
                 seen.add(pl_id)
                 items.append({
@@ -1511,22 +1574,32 @@ class PlaywrightStudio:
 
         try:
             self._ensure_open("створення плейлиста")
-            opened = self._click_text(("Новий плейлист", "New playlist"), timeout=4)
+            new_labels = ("Новий список відтворення", "Новий плейлист", "New playlist")
+            opened = self._click_text(new_labels, timeout=2.5)
             if not opened:
-                self._click_text(("Створити", "Create"), timeout=6)
+                create_trigger = self.page.locator(
+                    '.ytcpAppHeaderCreateIcon, #create-icon, button[aria-label="Створити"], button[aria-label="Create"]'
+                ).first
+                if create_trigger.count() and create_trigger.is_visible():
+                    create_trigger.click(timeout=5_000)
+                elif not self._click_text(("Створити", "Create"), timeout=6):
+                    raise BrowserError("не знайдено кнопку «Створити» у Studio")
                 time.sleep(0.5)
-                if not self._click_text(("Новий плейлист", "New playlist"), timeout=6):
-                    raise BrowserError("не знайдено кнопку «Новий плейлист»")
+                menu_item = self.page.locator('[test-id="new-playlist"]').first
+                if menu_item.count() and menu_item.is_visible():
+                    menu_item.click(timeout=4_000)
+                elif not self._click_text(new_labels, timeout=6):
+                    raise BrowserError("не знайдено пункт «Новий список відтворення»")
 
             dialog = self.page.locator(
-                "ytcp-playlist-creation-dialog tp-yt-paper-dialog, "
-                "ytcp-playlist-creation-dialog, tp-yt-paper-dialog:visible"
-            ).last
+                "ytcp-playlist-creation-dialog ytcp-dialog tp-yt-paper-dialog, "
+                "ytcp-playlist-creation-dialog tp-yt-paper-dialog.ytcp-dialog"
+            ).first
             dialog.wait_for(state="visible", timeout=15_000)
 
             title_box = dialog.locator(
-                '#title-textarea #textbox, ytcp-form-input-container textarea, '
-                'ytcp-form-input-container input, input[type="text"]'
+                '#title-textarea #textbox, [aria-label*="назв" i], [aria-label*="title" i], '
+                '#textbox, ytcp-form-input-container textarea, input[type="text"]'
             ).first
             title_box.wait_for(state="visible", timeout=10_000)
             self._fill_editable(title_box, clean_title)
@@ -1564,13 +1637,26 @@ class PlaywrightStudio:
 
     def _set_playlist_privacy_in_dialog(self, dialog, privacy: str) -> None:
         labels = PLAYLIST_PRIVACY_TEXT.get(privacy, PLAYLIST_PRIVACY_TEXT["private"])
+        want = {label.strip().lower() for label in labels}
         trigger = dialog.locator(
             "ytcp-text-dropdown-trigger, #privacy-select, tp-yt-paper-dropdown-menu"
         ).first
         if trigger.count() and trigger.is_visible():
             trigger.click(timeout=3_000)
             time.sleep(0.4)
-            if not self._click_text(labels, timeout=5):
+            options = self.page.locator("tp-yt-paper-item")
+            for idx in range(min(options.count(), 30)):
+                opt = options.nth(idx)
+                try:
+                    if not opt.is_visible():
+                        continue
+                    text = (opt.inner_text() or "").strip().lower()
+                    if text in want:
+                        opt.click(timeout=3_000)
+                        return
+                except Exception:  # noqa: BLE001
+                    continue
+            if not self._click_text(labels, timeout=4):
                 self.log(f"! не вдалося вибрати приватність плейлиста {privacy}")
         else:
             self._click_text(labels, scope=dialog, timeout=3)
@@ -1592,8 +1678,10 @@ class PlaywrightStudio:
         time.sleep(0.6)
 
         picker = self.page.locator(
-            "ytcp-playlist-dialog tp-yt-paper-dialog, ytcp-playlist-dialog, tp-yt-paper-dialog:visible"
-        ).last
+            "ytcp-playlist-dialog ytcp-dialog tp-yt-paper-dialog, "
+            "ytcp-playlist-dialog tp-yt-paper-dialog.ytcp-dialog, "
+            "ytcp-playlist-dialog tp-yt-paper-dialog"
+        ).first
         picker.wait_for(state="visible", timeout=10_000)
 
         found = self._check_playlist_item(picker, clean_title)
@@ -1601,15 +1689,21 @@ class PlaywrightStudio:
             new_btn = picker.locator(".new-playlist-button, #new-playlist-button").first
             if new_btn.count() and new_btn.is_visible():
                 new_btn.click(timeout=4_000)
-            elif not self._click_text(("Новий плейлист", "New playlist"), scope=picker, timeout=5):
-                raise BrowserError("у виборі плейлистів немає кнопки «Новий плейлист»")
+            elif not self._click_text(
+                ("Новий список відтворення", "Новий плейлист", "New playlist"),
+                scope=picker,
+                timeout=5,
+            ):
+                raise BrowserError("у виборі плейлистів немає кнопки «Новий список відтворення»")
             time.sleep(0.4)
             creation = self.page.locator(
-                "ytcp-playlist-creation-dialog tp-yt-paper-dialog, "
-                "ytcp-playlist-dialog textarea, tp-yt-paper-dialog:visible"
-            ).last
+                "ytcp-playlist-creation-dialog ytcp-dialog tp-yt-paper-dialog, "
+                "ytcp-playlist-creation-dialog tp-yt-paper-dialog.ytcp-dialog"
+            ).first
+            creation.wait_for(state="visible", timeout=10_000)
             title_box = creation.locator(
-                '#title-textarea #textbox, textarea, input[type="text"]'
+                '#title-textarea #textbox, [aria-label*="назв" i], [aria-label*="title" i], '
+                '#textbox, textarea, input[type="text"]'
             ).first
             title_box.wait_for(state="visible", timeout=8_000)
             self._fill_editable(title_box, clean_title)
