@@ -2063,6 +2063,8 @@ let playlistsCache = [];
 let selectedJobIds = new Set();
 let queueState = {enabled: false, running: false, interval_minutes: 30, next_run_at: null, items: []};
 let queuePoll = null;
+let lastQueueProgressSig = null;
+let lastOverviewSig = null;
 
 function setBusy(on, text) {
   busyCount = Math.max(0, busyCount + (on ? 1 : -1));
@@ -2360,6 +2362,14 @@ async function loadOverview() {
     overview = data;
     activeRun = data.sync || null;
     renderHeader();
+    const cnt = data.counts || {};
+    const sig = `${cnt.total || 0}:${cnt.published || 0}:${cnt.ready_to_publish || 0}:${cnt.errors || 0}`;
+    const changed = lastOverviewSig !== null && sig !== lastOverviewSig;
+    lastOverviewSig = sig;
+    if (changed) {
+      jobsCache.clear();
+      loadGroups();
+    }
   } catch (e) {
     setLog([`Помилка: ${e.message}`]);
   }
@@ -2804,27 +2814,48 @@ function renderQueue() {
     </div>`;
   }).join("");
 }
+function queueProgressSig(data) {
+  return (data.items || [])
+    .filter(i => i.status === "done" || i.status === "error")
+    .map(i => `${i.id}:${i.status}:${i.video_id || ""}:${i.job_status || ""}`)
+    .join("|");
+}
 async function loadBrowserQueue() {
   try {
+    const wasRunning = !!queueState.running;
     const data = await api("/api/browser-queue");
     queueState = data;
+    for (const it of data.items || []) {
+      if (it.status === "done") selectedJobIds.delete(it.job_id);
+    }
+    updateSelectedCount();
     const intervalEl = document.getElementById("pl-interval");
     if (intervalEl && document.activeElement !== intervalEl && data.interval_minutes) {
       intervalEl.value = String(data.interval_minutes);
     }
     renderQueue();
+    const sig = queueProgressSig(data);
+    const finishedItem = (lastQueueProgressSig !== null && sig !== lastQueueProgressSig) || (wasRunning && !data.running);
+    lastQueueProgressSig = sig;
+    if (finishedItem) {
+      jobsCache.clear();
+      await Promise.all([loadOverview(), loadGroups(), loadPlaylists()]);
+    }
     if (data.running || (data.enabled && (data.items || []).some(i => i.status === "pending"))) {
       ensureQueuePoll();
     }
-  } catch {}
+    return finishedItem;
+  } catch {
+    return false;
+  }
 }
 function ensureQueuePoll() {
   if (queuePoll) return;
   queuePoll = setInterval(async () => {
-    await loadBrowserQueue();
+    const refreshed = await loadBrowserQueue();
     if (!queueState.running && (!queueState.enabled || !(queueState.items || []).some(i => i.status === "pending"))) {
       clearInterval(queuePoll); queuePoll = null;
-      await afterChange();
+      if (!refreshed) await afterChange();
     }
   }, 5000);
 }

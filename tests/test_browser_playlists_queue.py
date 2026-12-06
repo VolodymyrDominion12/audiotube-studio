@@ -425,6 +425,14 @@ class BrowserPlaylistsAndQueueTests(BrowserPlaylistsQueueBase):
             self.assertGreater(next_dt, datetime.now(timezone.utc) + timedelta(minutes=25))
             self.assertEqual(len(uploaded_jobs), 1)
 
+            # задача №1 одразу має статус done, посилання на YouTube і playlist=True, поки №2 ще pending
+            _, jobs_body = self.request("/api/jobs")
+            jobs_by_id = {j["id"]: j for j in json.loads(jobs_body)["jobs"]}
+            self.assertEqual(jobs_by_id[self.jobs[0].id]["status"], "done")
+            self.assertTrue(jobs_by_id[self.jobs[0].id]["url"].startswith("https://youtu.be/"))
+            self.assertTrue(jobs_by_id[self.jobs[0].id]["playlist"])
+            self.assertEqual(jobs_by_id[self.jobs[1].id]["status"], "rendered")
+
             # run-next примусово запускає 2-ге відео без очікування 30 хв
             status, _ = self.request("/api/browser-queue/run-next", method="POST", data={})
             self.assertEqual(status, 200)
@@ -476,6 +484,9 @@ class BrowserPlaylistsAndQueueTests(BrowserPlaylistsQueueBase):
         self.assertIn("/api/playlists", html)
         self.assertIn("/api/browser-queue", html)
         self.assertIn("job-pick", html)
+        self.assertIn("queueProgressSig", html)
+        self.assertIn("lastQueueProgressSig", html)
+        self.assertIn("lastOverviewSig", html)
 
     def test_auth_error_pauses_scheduler(self):
         """BPL-R9: при BrowserAuthError планувальник ставить себе на паузу, щоб не спамити помилками."""
