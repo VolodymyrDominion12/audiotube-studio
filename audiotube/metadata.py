@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -285,6 +286,71 @@ def dump_sidecar(meta: VideoMeta, header: str = "") -> str:
 def write_sidecar(audio: Path, meta: VideoMeta, header: str = "") -> Path:
     side = sidecar_path(audio)
     side.write_text(dump_sidecar(meta, header), encoding="utf-8")
+    return side
+
+
+def rename_sidecar_title(audio: Path, title: str) -> Path:
+    """Змінює лише `title` у sidecar, зберігаючи решту YAML (spec 025).
+
+    Для наявного файлу замінюється тільки діапазон значення top-level ключа
+    `title`, тому поля, їх порядок, коментарі й службові ключі лишаються як були.
+    Файл записується атомарно; помилка валідації лишає його без змін.
+    """
+    clean = (title or "").strip()
+    if not clean:
+        raise MetadataError("назва відео не може бути порожньою")
+    side = sidecar_path(audio)
+    if not side.exists():
+        meta = load_meta(audio).model_copy(update={"title": clean})
+        return write_sidecar(audio, meta, header=f"Метадані для: {audio.name}")
+
+    try:
+        text = side.read_text(encoding="utf-8")
+        data = yaml.safe_load(text) or {}
+        if not isinstance(data, dict):
+            raise MetadataError(
+                f"помилка у файлі {side.name}: метадані мають бути YAML-об'єктом"
+            )
+        data["title"] = clean
+        VideoMeta.model_validate(data)
+        root = yaml.compose(text)
+    except MetadataError:
+        raise
+    except (OSError, yaml.YAMLError, ValueError) as e:
+        raise MetadataError(f"помилка у файлі {side.name}: {e}") from e
+
+    replacement = f"title: {json.dumps(clean, ensure_ascii=False)}"
+    span: tuple[int, int] | None = None
+    if isinstance(root, yaml.MappingNode):
+        for key_node, value_node in root.value:
+            if isinstance(key_node, yaml.ScalarNode) and key_node.value == "title":
+                span = (key_node.start_mark.index, value_node.end_mark.index)
+                break
+    if span is None:
+        sep = "" if not text or text.endswith("\n") else "\n"
+        new_text = f"{text}{sep}{replacement}\n"
+    else:
+        new_text = text[: span[0]] + replacement + text[span[1] :]
+
+    try:
+        checked = yaml.safe_load(new_text) or {}
+    except yaml.YAMLError as e:
+        raise MetadataError(f"не вдалося оновити назву у {side.name}: {e}") from e
+    if not isinstance(checked, dict) or str(checked.get("title") or "") != clean:
+        raise MetadataError(
+            f"не вдалося оновити назву у {side.name}: перевірка YAML не пройшла"
+        )
+
+    tmp = side.with_name(side.name + ".tmp")
+    try:
+        tmp.write_text(new_text, encoding="utf-8")
+        os.replace(tmp, side)
+    except OSError as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise MetadataError(f"не вдалося записати {side.name}: {e}") from e
     return side
 
 

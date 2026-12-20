@@ -108,7 +108,7 @@ def cmd_sync(args) -> int:
 
     marks = {
         "plan": "~", "download": "+", "repair": "+", "missing": "-", "restored": "↺",
-        "restore": "↺", "changed": "?", "deleted": "×",
+        "restore": "↺", "changed": "?", "deleted": "×", "archived": "□",
     }
     notes = {
         "missing": "  (зник із NotebookLM; локальний файл лишається)",
@@ -116,6 +116,7 @@ def cmd_sync(args) -> int:
         "restore": "  (файл уже є; прапорець видалення знято)",
         "changed": "  (вміст змінився в NotebookLM; локальний файл не змінено)",
         "deleted": "  (аудіо видалено локально — не качаємо повторно; spec 014)",
+        "archived": "  (запис в архіві — NotebookLM не чіпаємо; spec 024)",
     }
     for item in report.items:
         if item.action in marks:
@@ -138,6 +139,8 @@ def cmd_sync(args) -> int:
             ("видалено локально", report.deleted),
             ("відновлено видалених", report.recovered),
             ("виключено ноутбуків", report.excluded),
+            ("в архіві", report.archived),
+            ("архівних ноутбуків", report.archived_notebooks),
         )
         if n
     ]

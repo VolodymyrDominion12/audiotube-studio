@@ -63,6 +63,8 @@ draft → approved → in-progress → implemented
 | 021 | [Картка відео: статус субтитрів і опису з попапом](021-webui-job-details/spec.md) | implemented | `webui.py` |
 | 022 | [Виключення ноутбуків зі синхронізації](022-notebook-exclusions/spec.md) | implemented | `config.py`, `sync.py`, `cli.py`, `webui.py` |
 | 023 | [Плейлисти та відкладена браузерна черга (30 хв)](023-browser-playlists-queue/spec.md) | implemented | `browser_publish.py`, `db.py`, `webui.py` |
+| 024 | [Архівація записів і ноутбуків](024-archive/spec.md) | implemented | `db.py`, `sync.py`, `webui.py`, `daemon.py`, `cli.py` |
+| 025 | [Локальне перейменування відео у веб-UI](025-local-title-edit/spec.md) | implemented | `metadata.py`, `webui.py` |
 
 Спеки 001–004 написані **після** коду (reverse-engineered): вони фіксують поточну поведінку
 як контракт, щоб подальші зміни не ламали її непомітно.

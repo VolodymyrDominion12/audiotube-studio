@@ -68,6 +68,8 @@ class SyncReport:
     deleted: int = 0  # локальне аудіо свідомо видалено — не качаємо (spec 014)
     recovered: int = 0  # --restore-deleted: видалені аудіо повернуто (spec 020)
     excluded: int = 0  # ноутбуки з exclude_prefixes — повністю ігноруємо (spec 022)
+    archived: int = 0  # запис у архіві — NotebookLM і файли не чіпаємо (spec 024)
+    archived_notebooks: int = 0  # ноутбук у архіві — не чіпаємо навіть api.audio() (spec 024)
     errors: list[str] = field(default_factory=list)
     items: list[SyncItem] = field(default_factory=list)
 
@@ -155,6 +157,9 @@ class SyncService:
         restore_deleted: bool,
     ) -> SyncReport:
         report = SyncReport()
+        # spec 024: архівні артефакти не чіпаємо навіть для звірки зниклих
+        archived = self.db.archived_artifact_ids()
+        archived_notebooks = self.db.archived_notebook_ids()
         # dry-run показує весь план, а не обрізається запобіжником max_per_run
         cap = limit if limit is not None else (10**9 if dry_run else self.cfg.notebooklm.max_per_run)
         cap = max(1, cap)
@@ -170,6 +175,11 @@ class SyncService:
                 remote = [nb for nb in remote if not nb.shared]
             if notebook:
                 remote = [nb for nb in remote if self._matches(nb, notebook)]
+            if archived_notebooks:
+                # spec 024: архівний ноутбук не чіпаємо взагалі — навіть не питаємо api.audio()
+                skipped = [nb for nb in remote if nb.id in archived_notebooks]
+                report.archived_notebooks = len(skipped)
+                remote = [nb for nb in remote if nb.id not in archived_notebooks]
             excluded = [nb for nb in remote if self._is_excluded(nb)]
             if excluded:
                 # spec 022: такі ноутбуки не чіпаємо взагалі — ні файлів, ні записів у БД
@@ -198,7 +208,9 @@ class SyncService:
                     report.errors.append(f"{nb.title}: {e}")
                     continue
 
-                self._reconcile_artifacts(nb, {a.id for a in artifacts}, report, dry_run=dry_run)
+                self._reconcile_artifacts(
+                    nb, {a.id for a in artifacts}, report, dry_run=dry_run, archived=archived
+                )
 
                 for art in sorted(artifacts, key=lambda a: (_created_key(a), a.title)):
                     if stop:
@@ -207,6 +219,7 @@ class SyncService:
                     await self._one(
                         api, nb, art, title, folder, report,
                         dry_run=dry_run, force=force, restore_deleted=restore_deleted,
+                        archived=archived,
                     )
                     if report.total_new >= cap:
                         stop = True
@@ -228,9 +241,21 @@ class SyncService:
         dry_run: bool,
         force: bool,
         restore_deleted: bool,
+        archived: set[str],
     ) -> None:
         row = self.db.artifact(art.id)
         existing = Path(row["path"]) if row and row["path"] else None
+
+        if art.id in archived:
+            # spec 024: запис прибрано в архів — не качаємо, не перевіряємо, не знімаємо прапорець
+            report.archived += 1
+            report.items.append(
+                SyncItem(
+                    "archived", nb.title, title, existing, art.id,
+                    "запис в архіві — NotebookLM не чіпаємо",
+                )
+            )
+            return
 
         if not art.ready:
             report.skipped += 1
@@ -402,16 +427,25 @@ class SyncService:
     # --- зниклі артефакти (спека 005) ----------------------------------------
     def _reconcile_notebooks(self, alive: set[str], report: SyncReport, *, dry_run: bool) -> None:
         """Ноутбук пропав із NotebookLM цілком -> усі його артефакти missing."""
+        archived = self.db.archived_notebook_ids()
         for row in self.db.notebooks():
-            if row["id"] in alive:
+            if row["id"] in alive or str(row["id"]) in archived:
                 continue
             gone = self.db.artifacts(notebook_id=row["id"], state="downloaded")
             self._mark(gone, "missing", row["title"], report, dry_run=dry_run)
 
     def _reconcile_artifacts(
-        self, nb: RemoteNotebook, alive: set[str], report: SyncReport, *, dry_run: bool
+        self,
+        nb: RemoteNotebook,
+        alive: set[str],
+        report: SyncReport,
+        *,
+        dry_run: bool,
+        archived: set[str],
     ) -> None:
-        rows = self.db.artifacts(notebook_id=nb.id)
+        rows = [
+            r for r in self.db.artifacts(notebook_id=nb.id) if str(r["id"]) not in archived
+        ]
         gone = [r for r in rows if r["state"] == "downloaded" and r["id"] not in alive]
         back = [r for r in rows if r["state"] == "missing" and r["id"] in alive]
         self._mark(gone, "missing", nb.title, report, dry_run=dry_run)

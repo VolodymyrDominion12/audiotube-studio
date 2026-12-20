@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     subtitles TEXT,
     captions_id TEXT,
     error TEXT,
+    -- запис прибрано в архів (spec 024); NULL = активна задача
+    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -41,7 +43,9 @@ CREATE TABLE IF NOT EXISTS notebooks (
     slug TEXT NOT NULL UNIQUE,
     url TEXT,
     sources INTEGER,
-    synced_at TEXT
+    synced_at TEXT,
+    -- весь ноутбук прибрано в архів (spec 024); NULL = активний
+    archived_at TEXT
 );
 -- один рядок на аудіоартефакт; ключ ідемпотентності — id у NotebookLM
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -116,11 +120,17 @@ _MIGRATIONS = {
     "subtitles": "TEXT",
     "captions_id": "TEXT",
     "attempts": "INTEGER NOT NULL DEFAULT 0",
+    "archived_at": "TEXT",
 }
 
 # колонки artifacts, додані після першої версії (spec 014)
 _ARTIFACT_MIGRATIONS = {
     "audio_deleted": "INTEGER NOT NULL DEFAULT 0",
+}
+
+# колонки notebooks, додані після першої версії (spec 024)
+_NOTEBOOK_MIGRATIONS = {
+    "archived_at": "TEXT",
 }
 
 
@@ -145,6 +155,7 @@ class Job:
     subtitles: Path | None = None
     captions_id: str | None = None
     attempts: int = 0
+    archived_at: str | None = None
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> "Job":
@@ -158,6 +169,7 @@ class Job:
             subtitles=Path(r["subtitles"]) if r["subtitles"] else None,
             captions_id=r["captions_id"],
             attempts=r["attempts"],
+            archived_at=r["archived_at"],
         )
 
     @property
@@ -177,6 +189,7 @@ class Database:
         """Додає колонки, яких немає у базі, створеній попередньою версією."""
         self._add_columns("jobs", _MIGRATIONS)
         self._add_columns("artifacts", _ARTIFACT_MIGRATIONS)
+        self._add_columns("notebooks", _NOTEBOOK_MIGRATIONS)
         self.conn.commit()
 
     def _add_columns(self, table: str, migrations: dict[str, str]) -> None:
@@ -215,13 +228,88 @@ class Database:
         r = self.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         return Job.from_row(r) if r else None
 
-    def list(self, statuses: tuple[str, ...] | None = None) -> list[Job]:
+    def list(
+        self, statuses: tuple[str, ...] | None = None, *, include_archived: bool = False
+    ) -> list[Job]:
+        where: list[str] = []
+        args: list[str] = []
         if statuses:
-            q = f"SELECT * FROM jobs WHERE status IN ({','.join('?' * len(statuses))}) ORDER BY id"
-            rows = self.conn.execute(q, statuses).fetchall()
-        else:
-            rows = self.conn.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+            where.append(f"status IN ({','.join('?' * len(statuses))})")
+            args.extend(statuses)
+        if not include_archived:
+            where.append("archived_at IS NULL")
+        sql = "SELECT * FROM jobs"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        rows = self.conn.execute(sql + " ORDER BY id", args).fetchall()
         return [Job.from_row(r) for r in rows]
+
+    def archived_jobs(self) -> list[Job]:
+        """Задачі, прибрані в архів (spec 024), найновіші — першими."""
+        rows = self.conn.execute(
+            "SELECT * FROM jobs WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, id DESC"
+        ).fetchall()
+        return [Job.from_row(r) for r in rows]
+
+    def set_archived(self, job_id: int, *, archived: bool = True) -> Job:
+        """Ставить/знімає архів; дату першого архіву не перезаписує (spec 024)."""
+        now = _now()
+        if archived:
+            self.conn.execute(
+                """UPDATE jobs SET archived_at=COALESCE(archived_at, ?), video=NULL, updated_at=?
+                   WHERE id=?""",
+                (now, now, job_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE jobs SET archived_at=NULL, updated_at=? WHERE id=?", (now, job_id)
+            )
+        self.conn.commit()
+        return self.get(job_id)
+
+    def archived_artifact_ids(self) -> set[str]:
+        """Id артефактів, чия задача в архіві (spec 024).
+
+        Шукає і за `job_id`, і за шляхом: старі бази могли не зв'язати артефакт із задачею.
+        """
+        rows = self.conn.execute(
+            """SELECT a.id FROM artifacts a JOIN jobs j
+                   ON j.id = a.job_id OR a.path = j.audio
+               WHERE j.archived_at IS NOT NULL"""
+        ).fetchall()
+        return {str(r["id"]) for r in rows}
+
+    def set_notebook_archived(self, notebook_id: str, *, archived: bool = True) -> sqlite3.Row:
+        """Ставить/знімає архів ноутбука; дату першого архіву не перезаписує (spec 024)."""
+        now = _now()
+        if archived:
+            self.conn.execute(
+                "UPDATE notebooks SET archived_at=COALESCE(archived_at, ?) WHERE id=?",
+                (now, notebook_id),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE notebooks SET archived_at=NULL WHERE id=?", (notebook_id,)
+            )
+        self.conn.commit()
+        return self.notebook(notebook_id)
+
+    def archived_notebook_ids(self) -> set[str]:
+        """Id ноутбуків, повністю прибраних в архів (spec 024)."""
+        rows = self.conn.execute(
+            "SELECT id FROM notebooks WHERE archived_at IS NOT NULL"
+        ).fetchall()
+        return {str(r["id"]) for r in rows}
+
+    def job_artifacts(self, job_id: int, audio: Path | None = None) -> list[sqlite3.Row]:
+        """Артефакти задачі; шукає і за `job_id`, і за шляхом аудіо (spec 024)."""
+        clause, args = "job_id=?", [job_id]
+        if audio is not None:
+            clause += " OR path=?"
+            args.append(str(audio))
+        return self.conn.execute(
+            f"SELECT * FROM artifacts WHERE {clause} ORDER BY created_at, id", args
+        ).fetchall()
 
     def update(self, job_id: int, **fields) -> Job:
         fields = {k: (str(v) if isinstance(v, Path) else v) for k, v in fields.items()}
@@ -252,20 +340,25 @@ class Database:
             result.setdefault(int(row["job_id"]), (row["notebook_id"], row["title"]))
         return result
 
-    def jobs_for_notebook(self, notebook_id: str | None) -> list[Job]:
+    def jobs_for_notebook(
+        self, notebook_id: str | None, *, include_archived: bool = False
+    ) -> list[Job]:
         """Задачі ноутбука; `None` — задачі без жодного привʼязаного артефакту."""
+        archived = "" if include_archived else " AND j.archived_at IS NULL"
         if notebook_id is None:
             rows = self.conn.execute(
-                """SELECT * FROM jobs j
-                   WHERE NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id = j.id)
-                   ORDER BY j.id"""
+                f"""SELECT * FROM jobs j
+                    WHERE 1=1{archived}
+                      AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id = j.id)
+                    ORDER BY j.id"""
             ).fetchall()
         else:
             rows = self.conn.execute(
-                """SELECT j.* FROM jobs j
-                   WHERE EXISTS (SELECT 1 FROM artifacts a
-                                 WHERE a.job_id = j.id AND a.notebook_id = ?)
-                   ORDER BY j.id""",
+                f"""SELECT j.* FROM jobs j
+                    WHERE 1=1{archived}
+                      AND EXISTS (SELECT 1 FROM artifacts a
+                                  WHERE a.job_id = j.id AND a.notebook_id = ?)
+                    ORDER BY j.id""",
                 (notebook_id,),
             ).fetchall()
         return [Job.from_row(r) for r in rows]
@@ -377,10 +470,11 @@ class Database:
         return {int(r["job_id"]) for r in rows}
 
     # --- зведення для веб-UI (spec 008) -------------------------------------
-    def notebook_stats(self) -> list[sqlite3.Row]:
+    def notebook_stats(self, *, include_archived: bool = False) -> list[sqlite3.Row]:
         """Ноутбуки з лічильниками переказів; визначення лічильників — spec 008 §5."""
+        where = "" if include_archived else "WHERE n.archived_at IS NULL"
         return self.conn.execute(
-            """SELECT n.id, n.title, n.slug, n.url, n.sources, n.synced_at,
+            f"""SELECT n.id, n.title, n.slug, n.url, n.sources, n.synced_at,
                       COUNT(a.id) AS downloaded,
                       COALESCE(SUM(a.state = 'missing'), 0) AS missing,
                       COALESCE(SUM(a.audio_deleted), 0) AS deleted,
@@ -391,6 +485,7 @@ class Database:
                FROM notebooks n
                LEFT JOIN artifacts a ON a.notebook_id = n.id
                LEFT JOIN jobs j ON j.id = a.job_id
+               {where}
                GROUP BY n.id
                ORDER BY n.title"""
         ).fetchall()

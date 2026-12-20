@@ -31,7 +31,14 @@ from audiotube.config import Config
 from audiotube.daemon import daemon_lock, next_upload_at
 from audiotube.db import Database, Job, QuotaTracker
 from audiotube.media import has_ffmpeg
-from audiotube.metadata import MetadataError, VideoMeta, dump_sidecar, load_meta, sidecar_path
+from audiotube.metadata import (
+    MetadataError,
+    VideoMeta,
+    dump_sidecar,
+    load_meta,
+    rename_sidecar_title,
+    sidecar_path,
+)
 from audiotube.notebooklm import Adapter
 from audiotube.pipeline import STATUS_ORDER, Pipeline
 from audiotube.sync import SyncReport, SyncService, _short_id
@@ -160,6 +167,9 @@ def job_json(cfg: Config, job: Job, *, audio_deleted: bool = False) -> dict:
         "audio_deleted": bool(audio_deleted),
         "video_exists": bool(video and video.is_file()),
         "video_size": _size(video),
+        # spec 024: архівний запис ховається з активної черги
+        "archived": bool(job.archived_at),
+        "archived_at": job.archived_at,
     }
 
 
@@ -865,7 +875,7 @@ class WebApp:
     def groups(self) -> dict:
         """WEB3-R2: ноутбуки й «Без ноутбука» з лічильниками задач."""
         with Database(self.cfg.db_path) as db:
-            notebooks = [dict(nb) for nb in db.notebooks()]
+            notebooks = [dict(nb) for nb in db.notebooks() if not nb["archived_at"]]
             jobs = db.list()
             mapping = db.job_notebooks()
             deleted = db.audio_deleted_job_ids()
@@ -898,6 +908,8 @@ class WebApp:
                 row = db.notebook(key)
             if row is None:
                 raise NotFound(f"ноутбук {key} не знайдено")
+            if row["archived_at"]:
+                raise NotFound(f"ноутбук {key} в архіві")
             nb = dict(row)
 
         with Database(self.cfg.db_path) as db:
@@ -942,6 +954,8 @@ class WebApp:
                 job = pipe.db.get(job_id)
                 if not job:
                     raise WebError(f"задачу {job_id} не знайдено")
+                if job.archived_at and action not in ("archive", "unarchive"):
+                    raise WebError("задача в архіві — спершу розархівуйте її")
                 if action == "transcribe":
                     job = pipe.transcribe(job, force=force)
                 elif action == "describe":
@@ -971,6 +985,10 @@ class WebApp:
                     job = self._restore_audio(pipe, job, logs)
                 elif action == "delete_video":
                     job = self._delete_video(pipe, job, logs)
+                elif action == "archive":
+                    job = self._archive(pipe, job, logs)
+                elif action == "unarchive":
+                    job = self._unarchive(pipe, job, logs)
                 else:
                     raise WebError(f"невідома дія: {action}")
                 deleted = pipe.db.audio_deleted_job_ids()
@@ -1050,6 +1068,236 @@ class WebApp:
             logs.append(f"[{job.id}] локальне відео можна відрендерити знову")
         return pipe.db.update(job.id, video=None)
 
+    # --- архів (spec 024) -----------------------------------------------------
+    def _archive_candidates(self, job: Job) -> tuple[list[Path], list[Path]]:
+        """Шляхи аудіо/відео задачі; усі наявні мають бути в керованих теках."""
+        audio_paths = [job.audio, job.audio.with_name(job.audio.name + ".part")]
+        video_paths: list[Path] = []
+        if job.video:
+            video_paths.append(job.video)
+        video_paths.append(self.cfg.output / f"{job.slug}.mp4")
+        video_paths.append(self.cfg.output / f"{job.slug}_preview.mp4")
+
+        def unique(paths: list[Path], base: Path, label: str) -> list[Path]:
+            seen: set[Path] = set()
+            result: list[Path] = []
+            for path in paths:
+                key = path.resolve()
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append(path)
+            # спершу перевіряємо всі наявні файли, щоб не видалити частину й упасти
+            for path in result:
+                if path.exists():
+                    _ensure_managed(path, base, label)
+            return result
+
+        return (
+            unique(audio_paths, self.cfg.inbox, "аудіо"),
+            unique(video_paths, self.cfg.output, "відео"),
+        )
+
+    def _archive(self, pipe: Pipeline, job: Job, logs: list[str]) -> Job:
+        """Прибирає локальні аудіо/відео, ховає задачу з черги, лишаючи історію."""
+        if job.archived_at:
+            logs.append(f"[{job.id}] уже в архіві: {job.archived_at}")
+            return job
+
+        audio_paths, video_paths = self._archive_candidates(job)
+
+        removed_audio, freed_audio = [], 0
+        for path in audio_paths:
+            if path.exists():
+                freed_audio += _unlink_file(path, self.cfg.inbox, "аудіо")
+                removed_audio.append(path.name)
+        removed_video, freed_video = [], 0
+        for path in video_paths:
+            if path.exists():
+                freed_video += _unlink_file(path, self.cfg.output, "відео")
+                removed_video.append(path.name)
+
+        artifacts = pipe.db.job_artifacts(job.id, job.audio)
+        audio_ids = [str(r["id"]) for r in artifacts]
+        notebook_title = None
+        for row in artifacts:
+            nb = pipe.db.notebook(row["notebook_id"]) if row["notebook_id"] else None
+            if nb and not notebook_title:
+                notebook_title = nb["title"]
+
+        job = pipe.db.set_archived(job.id, archived=True)
+        marked = pipe.db.set_audio_deleted(job.id, job.audio, deleted=True)
+
+        if removed_audio:
+            logs.append(f"[{job.id}] видалено аудіо: {', '.join(removed_audio)} ({_human_size(freed_audio)})")
+        else:
+            logs.append(f"[{job.id}] аудіо на диску вже немає")
+        if removed_video:
+            logs.append(f"[{job.id}] видалено відео: {', '.join(removed_video)} ({_human_size(freed_video)})")
+        else:
+            logs.append(f"[{job.id}] відео на диску вже немає")
+        if notebook_title:
+            logs.append(f"[{job.id}] ноутбук у архіві: {notebook_title}")
+        if audio_ids:
+            logs.append(f"[{job.id}] збережено id аудіо: {', '.join(audio_ids)} (артефактів: {marked})")
+        else:
+            logs.append(f"[{job.id}] артефакту NotebookLM немає — id аудіо не збережено")
+        if job.video_id:
+            logs.append(f"[{job.id}] збережено id відео: {job.video_id}, посилання: {job.url}")
+        else:
+            logs.append(f"[{job.id}] відео ще не публікувалося")
+        logs.append(f"[{job.id}] запис прибрано з черги й синку; розархівувати — сторінка «Архів»")
+        return job
+
+    def _unarchive(self, pipe: Pipeline, job: Job, logs: list[str]) -> Job:
+        """Повертає задачу в чергу; аудіо завантажить наступний sync, не ця дія."""
+        if not job.archived_at:
+            logs.append(f"[{job.id}] не в архіві")
+            return job
+        for row in pipe.db.job_artifacts(job.id, job.audio):
+            nb = pipe.db.notebook(row["notebook_id"]) if row["notebook_id"] else None
+            if nb and nb["archived_at"]:
+                raise WebError("ноутбук в архіві — спершу розархівуйте його")
+        marked = pipe.db.set_audio_deleted(job.id, job.audio, deleted=False)
+        job = pipe.db.set_archived(job.id, archived=False)
+        logs.append(f"[{job.id}] розархівовано: запис повернуто в чергу")
+        if marked:
+            logs.append(f"[{job.id}] аудіо знову доступне для синку; натисніть «Синк»")
+        else:
+            logs.append(f"[{job.id}] артефакту NotebookLM немає — аудіо не повернеться")
+        if job.video_id:
+            logs.append(f"[{job.id}] історія YouTube лишається: {job.url}")
+        return job
+
+    def _archive_notebook(self, pipe: Pipeline, nb: sqlite3.Row, logs: list[str]) -> int:
+        """Архівує всі активні задачі ноутбука; спершу перевіряє шляхи всіх файлів."""
+        if nb["archived_at"]:
+            logs.append(f"ноутбук «{nb['title']}» уже в архіві")
+            return 0
+        jobs = pipe.db.jobs_for_notebook(nb["id"])
+        for job in jobs:
+            self._archive_candidates(job)
+        for job in jobs:
+            self._archive(pipe, job, logs)
+        pipe.db.set_notebook_archived(nb["id"], archived=True)
+        if jobs:
+            logs.append(f"ноутбук «{nb['title']}» заархівовано: записів {len(jobs)}")
+        else:
+            logs.append(f"ноутбук «{nb['title']}» заархівовано: активних записів не було")
+        return len(jobs)
+
+    def _unarchive_notebook(self, pipe: Pipeline, nb: sqlite3.Row, logs: list[str]) -> int:
+        """Повертає всі задачі ноутбука; аудіо завантажить наступний sync."""
+        if not nb["archived_at"]:
+            logs.append(f"ноутбук «{nb['title']}» не в архіві")
+            return 0
+        jobs = pipe.db.jobs_for_notebook(nb["id"], include_archived=True)
+        for job in jobs:
+            pipe.db.set_archived(job.id, archived=False)
+            pipe.db.set_audio_deleted(job.id, job.audio, deleted=False)
+        pipe.db.set_notebook_archived(nb["id"], archived=False)
+        logs.append(f"ноутбук «{nb['title']}» розархівовано: записів {len(jobs)}")
+        if jobs:
+            logs.append("аудіо повернеться наступним синком; натисніть «Синк»")
+        return len(jobs)
+
+    def notebook_archive(self, notebook_id: str, action: str) -> dict:
+        """ARC-R11/R15: архів/розархів цілого ноутбука зі збереженням історії."""
+        logs: list[str] = []
+        with self.lock:
+            pipe = Pipeline(self.cfg, log=logs.append, interactive=False)
+            try:
+                nb = pipe.db.notebook(notebook_id)
+                if nb is None:
+                    raise NotFound(f"ноутбук {notebook_id} не знайдено")
+                if action == "archive":
+                    count = self._archive_notebook(pipe, nb, logs)
+                elif action == "unarchive":
+                    count = self._unarchive_notebook(pipe, nb, logs)
+                else:
+                    raise WebError(f"невідома дія ноутбука: {action}")
+                row = pipe.db.notebook(notebook_id)
+                notebook = {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "slug": row["slug"],
+                    "url": row["url"],
+                    "archived": bool(row["archived_at"]),
+                    "archived_at": row["archived_at"],
+                }
+            finally:
+                pipe.db.close()
+        return {
+            "ok": True,
+            "action": action,
+            "notebook": notebook,
+            "archived": count if action == "archive" else 0,
+            "restored": count if action == "unarchive" else 0,
+            "log": logs,
+            "message": logs[-1] if logs else "готово",
+        }
+
+    def archive(self) -> dict:
+        """ARC-R6/R13: заархівовані записи й папки ноутбуків."""
+        with Database(self.cfg.db_path) as db:
+            jobs = db.archived_jobs()
+            notebook_by_id = {str(row["id"]): dict(row) for row in db.notebooks()}
+            items = []
+            for job in jobs:
+                arts = db.job_artifacts(job.id, job.audio)
+                audios, notebook = [], None
+                for row in arts:
+                    nb = notebook_by_id.get(str(row["notebook_id"]))
+                    if nb and notebook is None:
+                        notebook = {
+                            "id": nb["id"],
+                            "title": nb["title"],
+                            "slug": nb["slug"],
+                            "url": nb["url"],
+                            "archived": bool(nb["archived_at"]),
+                            "archived_at": nb["archived_at"],
+                        }
+                    audios.append(
+                        {
+                            "audio_id": str(row["id"]),
+                            "title": row["title"],
+                            "created_at": row["created_at"],
+                            "duration": row["duration"],
+                            "bytes": row["bytes"],
+                            "state": row["state"],
+                        }
+                    )
+                items.append(
+                    {
+                        "id": job.id,
+                        "title": job.title or job.audio.name,
+                        "slug": job.slug,
+                        "status": job.status,
+                        "archived_at": job.archived_at,
+                        "notebook": notebook,
+                        "audios": audios,
+                        "video_id": job.video_id,
+                        "video_url": job.url,
+                        "playlist_id": job.playlist_id,
+                        "captions_id": job.captions_id,
+                        "thumbnail": _rel(self.cfg, job.thumbnail),
+                        "has_transcript": _transcript_path(self.cfg, job).exists(),
+                        "has_subtitles": _subtitles_path(self.cfg, job).exists(),
+                        "audio_exists": job.audio.is_file(),
+                        "video_exists": bool(job.video and job.video.is_file()),
+                    }
+                )
+        groups: dict[str, dict] = {}
+        for item in items:
+            nb = item["notebook"]
+            key = nb["id"] if nb else "__none__"
+            group = groups.setdefault(
+                key, {"key": key, "notebook": nb, "items": [], "total": 0}
+            )
+            group["items"].append(item)
+            group["total"] += 1
+        return {"ok": True, "items": items, "total": len(items), "groups": list(groups.values())}
+
     def scan(self) -> dict:
         logs: list[str] = []
         with self.lock:
@@ -1085,6 +1333,31 @@ class WebApp:
                 deleted = pipe.db.audio_deleted_job_ids()
                 return {
                     "ok": True, "message": "метадані збережено",
+                    "job": job_json(self.cfg, job, audio_deleted=job.id in deleted),
+                }
+            finally:
+                pipe.db.close()
+
+    def rename_job(self, job_id: int, title: str) -> dict:
+        """Швидко змінює локальну назву задачі й YAML (spec 025)."""
+        clean = (title or "").strip()
+        if not clean:
+            raise WebError("назва відео не може бути порожньою")
+        with self.lock:
+            pipe = Pipeline(self.cfg, log=lambda *_: None)
+            try:
+                job = pipe.db.get(job_id)
+                if not job:
+                    raise NotFound(f"задачу {job_id} не знайдено")
+                try:
+                    rename_sidecar_title(job.audio, clean)
+                except MetadataError as e:
+                    raise WebError(str(e)) from e
+                job = pipe.db.update(job.id, title=clean)
+                deleted = pipe.db.audio_deleted_job_ids()
+                return {
+                    "ok": True,
+                    "message": f"назву змінено: «{clean}»",
                     "job": job_json(self.cfg, job, audio_deleted=job.id in deleted),
                 }
             finally:
@@ -1192,6 +1465,8 @@ class WebApp:
             nb = db.notebook(notebook_id)
             if nb is None:
                 raise NotFound(f"ноутбук {notebook_id} не знайдено")
+            if nb["archived_at"]:
+                raise NotFound(f"ноутбук {notebook_id} в архіві")
             rows = db.notebook_items(notebook_id)
         items = [
             {
@@ -1286,6 +1561,8 @@ class WebApp:
             row = db.notebook(notebook_id)
         if row is None:
             raise NotFound(f"ноутбук {notebook_id} не знайдено")
+        if row["archived_at"]:
+            raise WebError("ноутбук в архіві — спершу розархівуйте його")
         nb = dict(row)
 
         with self._sync_state_lock:
@@ -1331,8 +1608,11 @@ class WebApp:
     def notebook_sync(self, notebook_id: str) -> dict:
         """WEB3-R9: стан фонового прогону для конкретного ноутбука."""
         with Database(self.cfg.db_path) as db:
-            if db.notebook(notebook_id) is None:
+            row = db.notebook(notebook_id)
+            if row is None:
                 raise NotFound(f"ноутбук {notebook_id} не знайдено")
+            if row["archived_at"]:
+                raise NotFound(f"ноутбук {notebook_id} в архіві")
         with self._sync_state_lock:
             run = (
                 self._run_json(self.sync_run)
@@ -1483,6 +1763,8 @@ def report_json(report: SyncReport) -> dict:
         "deleted": report.deleted,
         "recovered": report.recovered,
         "excluded": report.excluded,
+        "archived": report.archived,
+        "archived_notebooks": report.archived_notebooks,
         "errors": list(report.errors),
         "items": [
             {"action": i.action, "notebook": i.notebook, "title": i.title, "message": i.message}
@@ -1504,6 +1786,10 @@ def _sync_summary(report: SyncReport, dry_run: bool) -> str:
         parts.append(f"відновлено видалених {report.recovered}")
     if report.excluded:
         parts.append(f"виключено ноутбуків {report.excluded}")
+    if report.archived:
+        parts.append(f"в архіві {report.archived}")
+    if report.archived_notebooks:
+        parts.append(f"архівних ноутбуків {report.archived_notebooks}")
     if report.errors:
         parts.append(f"помилок {len(report.errors)}")
     return ", ".join(parts)
@@ -1600,6 +1886,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
             elif parts[0] == "notebooks" and len(parts) <= 2:
                 self._send(200, NOTEBOOKS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif parts == ["archive"]:
+                self._send(200, ARCHIVE_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif parts == ["api", "archive"]:
+                self._json(200, self.app.archive())
             elif parts == ["api", "state"]:
                 self._json(200, self.app.state())
             elif parts == ["api", "overview"]:
@@ -1697,6 +1987,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(200, self.app.clear_browser_queue())
             elif len(parts) == 4 and parts[:2] == ["api", "groups"] and parts[3] == "sync":
                 self._json(202, self.app.start_notebook_sync(unquote(parts[2])))
+            elif (
+                len(parts) == 4
+                and parts[:2] == ["api", "notebooks"]
+                and parts[3] in ("archive", "unarchive")
+            ):
+                self._json(200, self.app.notebook_archive(unquote(parts[2]), parts[3]))
             elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "browser-upload":
                 query = parse_qs(urlparse(self.path).query)
                 review = query.get("review", ["0"])[0] in ("1", "true")
@@ -1726,8 +2022,13 @@ class _Handler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "meta":
                 data = self._body()
                 self._json(200, self.app.save_meta(int(parts[2]), str(data.get("yaml", ""))))
+            elif len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "title":
+                data = self._body()
+                self._json(200, self.app.rename_job(int(parts[2]), str(data.get("title") or "")))
             else:
                 self._error(404, "немає такого маршруту")
+        except NotFound as e:
+            self._error(404, str(e))
         except RuntimeError as e:  # WebError, YouTubeError, TranscriptionError, LLMError
             self._error(400, str(e))
         except Exception as e:  # noqa: BLE001
@@ -1815,6 +2116,9 @@ HTML = r"""<!doctype html>
   .job { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:12px; }
   .job .top { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   .job .title { font-weight:600; font-size:16px; }
+  .job .title-edit { background:transparent; border:0; color:var(--muted); padding:2px 5px;
+                     font-size:15px; line-height:1; }
+  .job .title-edit:hover { color:var(--accent); }
   .job .sub { color:var(--muted); font-size:12px; margin-top:4px; }
   .badge { font-size:11px; text-transform:uppercase; letter-spacing:.4px; padding:3px 8px; border-radius:6px;
            background:#25303c; color:#b9c6d3; }
@@ -1904,6 +2208,9 @@ HTML = r"""<!doctype html>
   .grp-meta .ok b { color:var(--ok); }
   .grp-syncdate { color:var(--muted); font-size:11.5px; white-space:nowrap; margin-top:3px; }
   .grp-sync { flex:none; align-self:center; margin:0 12px; font-size:12px; padding:6px 10px; }
+  .grp-archive { flex:none; align-self:center; margin:0 12px 0 0; font-size:12px; padding:6px 10px;
+                 color:var(--err); }
+  .grp-archive:hover { border-color:var(--err); }
   .grp-body { border-top:1px solid var(--line); padding:0 14px 4px; background:rgba(0,0,0,.08); }
   .grp-jobs { padding-top:12px; }
   .grp-jobs .job { margin-bottom:12px; }
@@ -1921,6 +2228,7 @@ HTML = r"""<!doctype html>
   @media (max-width:640px) {
     .grp-row { flex-wrap:wrap; }
     .grp-sync { margin:0 14px 12px 34px; }
+    .grp-archive { margin:0 14px 12px 0; }
     .grp-nblink { margin:0 0 12px 34px; padding:0; }
     .grp-title { flex-wrap:wrap; }
     .grp-title-text { white-space:normal; }
@@ -1956,6 +2264,7 @@ HTML = r"""<!doctype html>
   <span class="pill" id="cfg">…</span>
   <span class="pill" id="counts">…</span>
   <span class="spacer"></span>
+  <a class="navlink" href="/archive">Архів</a>
   <a class="navlink" href="/notebooks">Ноутбуки</a>
   <button class="ghost" id="toggle-log">Журнал</button>
   <button class="primary" id="scan">Сканувати inbox</button>
@@ -2178,6 +2487,10 @@ function groupHtml(g) {
   const sync = g.can_sync
     ? `<button class="grp-sync" type="button" data-sync="${key}">Синк + відео</button>`
     : `<span class="hint" style="align-self:center;margin:0 12px">без NotebookLM</span>`;
+  const archive = g.can_sync
+    ? `<button class="grp-archive" type="button" data-archive="${key}"
+               title="Архівувати всі записи ноутбука">Архівувати</button>`
+    : "";
   const syncDate = g.can_sync ? fmtDate(g.synced_at) : "";
   return `<div class="grp" data-key="${key}">
     <div class="grp-row">
@@ -2191,6 +2504,7 @@ function groupHtml(g) {
       </button>
       ${nbLink}
       ${sync}
+      ${archive}
     </div>
     <div class="grp-body" id="grp-body-${safe}" role="region" hidden></div>
   </div>`;
@@ -2333,6 +2647,9 @@ function jobCard(j, showGroup = false) {
     : "";
   return `<div class="job">
     <div class="top">${badge}<span class="title">${esc(j.title)}</span>
+      <button type="button" class="title-edit" data-title="${esc(j.title)}"
+              title="Перейменувати відео" aria-label="Перейменувати відео"
+              onclick="renameJob(${j.id}, this.dataset.title)">✎</button>
       <span class="hint">${fmtDur(j.duration)}</span>${pickBox}</div>
     <div class="sub">#${j.id} · ${esc(j.audio)}${nb} · ${esc(j.status)}${yt}${flags ? " · " + flags : ""}</div>
     ${j.error ? `<div class="err">${esc(j.error)}</div>` : ""}
@@ -2355,6 +2672,7 @@ function jobCard(j, showGroup = false) {
         : `<button class="primary" onclick="act(${j.id},'upload')">Опублікувати</button>
            ${j.video_exists ? `<button class="ghost" onclick="browserUpload(${j.id})">Через браузер</button>` : ""}`}
       <button class="ghost" onclick="act(${j.id},'reset')">Скинути</button>
+      <button class="ghost danger" onclick="archiveJob(${j.id})">Архівувати</button>
     </div>
   </div>`;
 }
@@ -2452,7 +2770,9 @@ async function act(id, action, force = false) {
               : action === "upload" ? "завантаження на YouTube…"
               : action === "delete_audio" ? "видаляю аудіо…"
               : action === "delete_video" ? "видаляю відео…"
-              : action === "restore_audio" ? "відновлюю позначку…" : "працюю…");
+              : action === "restore_audio" ? "відновлюю позначку…"
+              : action === "archive" ? "архівую запис…"
+              : action === "unarchive" ? "повертаю з архіву…" : "працюю…");
   try {
     const data = await api(`/api/jobs/${id}/${action}${force ? "?force=1" : ""}`, {method: "POST"});
     setLog(data.log && data.log.length ? data.log : [data.message]);
@@ -2468,12 +2788,37 @@ async function deleteAudio(id) {
                "Синк не качатиме це аудіо повторно; можна відновити кнопкою «Відновити аудіо».")) return;
   await act(id, "delete_audio");
 }
+async function renameJob(id, current) {
+  const value = prompt("Нова назва відео", current || "");
+  if (value === null) return;
+  const title = value.trim();
+  if (!title) { setLog(["назва відео не може бути порожньою"]); return; }
+  setBusy(true, "змінюю назву…");
+  try {
+    const data = await api(`/api/jobs/${id}/title`, {
+      method: "PUT", body: JSON.stringify({title}),
+    });
+    setLog([data.message]);
+  } catch (e) {
+    setLog([`Помилка: ${e.message}`]);
+  } finally {
+    setBusy(false);
+    await afterChange();
+  }
+}
 async function deleteVideo(id) {
   if (!confirm("Видалити локальні mp4 (відео і прев'ю)? Якщо відео вже на YouTube, воно там лишиться; " +
                "транскрипт і субтитри теж лишаться, файл можна відрендерити знову.")) return;
   await act(id, "delete_video");
 }
 async function restoreAudio(id) { await act(id, "restore_audio"); }
+async function archiveJob(id) {
+  if (!confirm("Архівувати запис? Локальні аудіо та mp4 (відео й прев'ю) буде видалено. " +
+               "Ноутбук, id аудіо, id відео й посилання на YouTube лишаться; " +
+               "запис зникне з черги, і синк більше не чіпатиме його аудіо в NotebookLM. " +
+               "Повернути можна на сторінці «Архів».")) return;
+  await act(id, "archive");
+}
 async function publishJob(id) {
   const sel = document.getElementById(`privacy-${id}`);
   const privacy = sel ? sel.value : "public";
@@ -2741,6 +3086,28 @@ async function syncGroup(key) {
     setSyncButtonsDisabled(false);
   }
 }
+async function archiveNotebook(key) {
+  const g = groupsByKey.get(key);
+  if (!g || !g.can_sync) return;
+  const sid = g.short_id || shortId(g.id);
+  const label = g.duplicate_title && sid ? `«${g.title}» (#${sid})` : `«${g.title}»`;
+  if (!confirm(`Архівувати весь ноутбук ${label}?\n\n` +
+               "Буде видалено аудіо та локальні mp4 усіх його записів; записи про ноутбук, " +
+               "id аудіо, id відео й посилання на YouTube лишаться. Ноутбук зникне зі сторінки " +
+               "задач і синку; повернути його можна на сторінці «Архів».")) return;
+  setBusy(true, "архівую ноутбук…");
+  try {
+    const data = await api(`/api/notebooks/${encodeURIComponent(key)}/archive`, {
+      method: "POST", body: "{}",
+    });
+    setLog(data.log && data.log.length ? data.log : [data.message]);
+  } catch (e) {
+    setLog([`Помилка: ${e.message}`]);
+  } finally {
+    setBusy(false);
+    await afterChange();
+  }
+}
 function maybeResumeSync() {
   const run = overview.sync;
   if (!run || run.status !== "running" || syncPoll) return;
@@ -2991,6 +3358,8 @@ document.getElementById("jobs").addEventListener("change", e => {
 document.getElementById("jobs").addEventListener("click", e => {
   const sync = e.target.closest(".grp-sync");
   if (sync) { syncGroup(sync.dataset.sync); return; }
+  const archive = e.target.closest(".grp-archive");
+  if (archive) { archiveNotebook(archive.dataset.archive); return; }
   const head = e.target.closest(".grp-head");
   if (head) {
     const row = head.closest(".grp");
@@ -3121,6 +3490,7 @@ NOTEBOOKS_HTML = r"""<!doctype html>
 <header>
   <h1><a href="/notebooks" style="color:inherit">Ноутбуки</a></h1>
   <a href="/">← Черга задач</a>
+  <a href="/archive">Архів</a>
   <span class="spacer"></span>
   <button id="sync-plan">Синк (план)</button>
   <button class="primary" id="sync-run">Синк</button>
@@ -3449,6 +3819,227 @@ document.getElementById("sync-run").onclick = () => {
 };
 refresh();
 setInterval(loadDaemon, 30000);
+</script>
+</body>
+</html>
+"""
+
+
+ARCHIVE_HTML = r"""<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Архів · AudioTube Studio</title>
+<style>
+  :root { --bg:#101418; --panel:#171d24; --panel2:#1f2731; --text:#e8eef5; --muted:#93a4b5;
+          --accent:#4ea1ff; --ok:#41c98a; --warn:#ffb454; --err:#ff6b6b; --line:#2a3542; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:rgba(16,20,24,.96); border-bottom:1px solid var(--line);
+           padding:14px 22px; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; font-weight:650; }
+  a { color:var(--accent); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  .spacer { flex:1; }
+  .pill { padding:2px 9px; border-radius:99px; background:var(--panel2); color:var(--muted); font-size:12px; }
+  main { padding:18px 22px 60px; max-width:1100px; margin:0 auto; }
+  .hint { color:var(--muted); font-size:13px; }
+  button { background:var(--panel2); color:var(--text); border:1px solid var(--line); border-radius:8px;
+           padding:7px 12px; font:inherit; font-size:13px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#06121f; font-weight:600; }
+  button:disabled { opacity:.45; cursor:wait; }
+  .item { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px;
+          margin-bottom:12px; }
+  .folder { border:1px solid var(--line); border-radius:12px; margin-bottom:16px; overflow:hidden; }
+  .folder-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:11px 14px;
+                 background:var(--panel2); border-bottom:1px solid var(--line); }
+  .folder-mark { color:var(--accent); font-size:12px; }
+  .folder-title { font-weight:650; font-size:15px; }
+  .folder-body { padding:12px 14px 2px; background:rgba(0,0,0,.08); }
+  .folder-body .item { background:var(--panel); }
+  .chip.archived { color:var(--warn); border-color:#5c4a2b; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .title { font-weight:600; font-size:16px; }
+  .badge { font-size:11px; text-transform:uppercase; letter-spacing:.4px; padding:3px 8px; border-radius:6px;
+           background:#25303c; color:#b9c6d3; }
+  .badge.uploaded { background:#3d3320; color:#ffcd7a; }
+  .badge.done { background:#1d3f38; color:#5fe0c0; }
+  .badge.rendered { background:#1f3d2f; color:#66d19e; }
+  .meta { display:flex; flex-direction:column; gap:5px; margin-top:10px; font-size:13px; }
+  .meta .k { color:var(--muted); display:inline-block; min-width:92px; }
+  .audio { margin:2px 0; }
+  code { font:12px/1.3 ui-monospace, monospace; background:var(--panel2); border:1px solid var(--line);
+         border-radius:5px; padding:1px 5px; }
+  .muted { color:var(--muted); }
+  .foot { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; padding-top:10px;
+          border-top:1px dashed var(--line); }
+  .chip { border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--muted); }
+  .chip.yes { color:var(--ok); border-color:#2f5b49; }
+  .empty { color:var(--muted); padding:40px 0; text-align:center; }
+  .bad { color:var(--err); }
+  #log { margin-top:18px; background:#0b0f13; border:1px solid var(--line); border-radius:10px;
+         font:12px/1.5 ui-monospace, monospace; padding:10px 14px; color:#a9bccd; white-space:pre-wrap; display:none; }
+  #log.on { display:block; }
+  @media (max-width:640px) { header, main { padding-left:16px; padding-right:16px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Архів</h1>
+  <a href="/">← Черга задач</a>
+  <a href="/notebooks">Ноутбуки</a>
+  <span class="spacer"></span>
+  <span class="pill" id="total">…</span>
+</header>
+<main>
+  <p class="hint">Тут записи, чиї локальні аудіо й відео видалені, згруповані за ноутбуками.
+  Ноутбук, id аудіо, id відео та посилання збережені; синк і демон не чіпають їх у NotebookLM,
+  доки ви не розархівуєте запис або цілий ноутбук.</p>
+  <div id="content"><div class="empty">Завантаження…</div></div>
+  <div id="log"></div>
+</main>
+<script>
+const UA = {new:"нове", transcribed:"транскрипт", described:"метадані", rendered:"відрендерено",
+            uploaded:"на YouTube", done:"готово"};
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function fmtDur(s) {
+  if (!s) return "—";
+  s = Math.round(s); const m = Math.floor(s / 60), r = s % 60;
+  return Math.floor(m / 60) ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2,'0')}:${String(r).padStart(2,'0')}`
+                            : `${m}:${String(r).padStart(2,'0')}`;
+}
+function fmtSize(n) {
+  if (n == null) return "—";
+  let v = Number(n);
+  for (const u of ["Б", "КБ", "МБ", "ГБ", "ТБ"]) {
+    if (v < 1024 || u === "ТБ") return `${u === "Б" ? Math.round(v) : v.toFixed(1)} ${u}`;
+    v /= 1024;
+  }
+  return `${v.toFixed(1)} ТБ`;
+}
+function fmtDate(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return esc(iso);
+  return d.toLocaleString("uk-UA", {day:"2-digit", month:"2-digit", year:"numeric",
+                                    hour:"2-digit", minute:"2-digit"});
+}
+async function api(path, opts = {}) {
+  const res = await fetch(path, {headers: {"Content-Type": "application/json"}, ...opts});
+  let data;
+  try { data = await res.json(); } catch { throw new Error(`HTTP ${res.status}`); }
+  if (!res.ok || data.ok === false) throw new Error(data.message || `HTTP ${res.status}`);
+  return data;
+}
+function setLog(lines) {
+  const el = document.getElementById("log");
+  el.classList.add("on");
+  el.textContent = (lines || []).join("\n");
+}
+function itemHtml(i, canUnarchive = true) {
+  const nb = i.notebook
+    ? (i.notebook.url
+        ? `<a href="${esc(i.notebook.url)}" target="_blank" rel="noreferrer">${esc(i.notebook.title)}</a>`
+        : esc(i.notebook.title))
+    : `<span class="muted">без ноутбука</span>`;
+  const audios = (i.audios || []).length
+    ? i.audios.map(a => `<div class="audio"><code>${esc(a.audio_id)}</code>
+        ${esc(a.title || "—")}
+        <span class="muted">· ${fmtDur(a.duration)} · ${fmtSize(a.bytes)} · ${esc(a.state)}</span></div>`).join("")
+    : `<span class="muted">—</span>`;
+  const video = i.video_id
+    ? `<code>${esc(i.video_id)}</code> ·
+       <a href="${esc(i.video_url)}" target="_blank" rel="noreferrer">${esc(i.video_url)}</a>`
+    : `<span class="muted">ще не публікувалося</span>`;
+  const extra = [
+    i.playlist_id ? `<span class="chip">плейлист ${esc(i.playlist_id)}</span>` : "",
+    i.captions_id ? `<span class="chip">субтитри YouTube</span>` : "",
+  ].filter(Boolean).join("");
+  return `<div class="item">
+    <div class="row">
+      <span class="badge ${esc(i.status)}">${esc(UA[i.status] || i.status)}</span>
+      <span class="title">${esc(i.title)}</span>
+      <span class="muted">#${i.id} · ${esc(i.slug)}</span>
+      <span class="spacer"></span>
+      <span class="muted">в архіві ${fmtDate(i.archived_at)}</span>
+    </div>
+    <div class="meta">
+      <div><span class="k">Ноутбук:</span> ${nb}</div>
+      <div><span class="k">id аудіо:</span> ${audios}</div>
+      <div><span class="k">id відео:</span> ${video}</div>
+    </div>
+    <div class="foot">
+      <span class="chip ${i.has_transcript ? "yes" : ""}">транскрипт: ${i.has_transcript ? "є" : "немає"}</span>
+      <span class="chip ${i.has_subtitles ? "yes" : ""}">субтитри: ${i.has_subtitles ? "є" : "немає"}</span>
+      ${extra}
+      <span class="spacer"></span>
+      ${canUnarchive
+        ? `<button class="primary" onclick="unarchive(${i.id})">Розархівувати</button>`
+        : ""}
+    </div>
+  </div>`;
+}
+function groupHtml(g) {
+  const nb = g.notebook;
+  const title = nb ? nb.title : "Без ноутбука";
+  const archived = !!(nb && nb.archived);
+  const count = Number(g.total || (g.items || []).length || 0);
+  const word = count === 1 ? "запис" : (count > 1 && count < 5 ? "записи" : "записів");
+  const link = nb && nb.url
+    ? `<a href="${esc(nb.url)}" target="_blank" rel="noreferrer">NotebookLM ↗</a>` : "";
+  const badge = archived ? `<span class="chip archived">ноутбук в архіві</span>` : "";
+  const button = archived && nb
+    ? `<button class="primary" onclick="unarchiveNotebook('${esc(nb.id)}')">Розархівувати ноутбук</button>`
+    : "";
+  return `<section class="folder">
+    <div class="folder-head">
+      <span class="folder-mark" aria-hidden="true">▸</span>
+      <span class="folder-title">${esc(title)}</span>
+      <span class="muted">${count} ${word}</span>
+      ${badge}${link}<span class="spacer"></span>${button}
+    </div>
+    <div class="folder-body">${(g.items || []).map(i => itemHtml(i, !archived)).join("")}</div>
+  </section>`;
+}
+async function load() {
+  const box = document.getElementById("content");
+  try {
+    const data = await api("/api/archive");
+    const groups = data.groups || [];
+    document.getElementById("total").textContent = `записів: ${data.total || 0}`;
+    box.innerHTML = groups.length
+      ? groups.map(groupHtml).join("")
+      : `<div class="empty">Архів порожній. Натисніть «Архівувати» на картці задачі або «Архівувати» біля ноутбука.</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="empty bad">Помилка: ${esc(e.message)}</div>`;
+  }
+}
+async function unarchiveNotebook(id) {
+  if (!confirm("Розархівувати ноутбук? Усі його записи повернуться в чергу; " +
+               "аудіо завантажиться наступним «Синк».")) return;
+  try {
+    const data = await api(`/api/notebooks/${encodeURIComponent(id)}/unarchive`, {
+      method: "POST", body: "{}",
+    });
+    setLog(data.log && data.log.length ? data.log : [data.message]);
+    await load();
+  } catch (e) {
+    setLog([`Помилка: ${e.message}`]);
+  }
+}
+async function unarchive(id) {
+  if (!confirm("Розархівувати запис? Він повернеться в чергу; аудіо завантажиться наступним «Синк».")) return;
+  try {
+    const data = await api(`/api/jobs/${id}/unarchive`, {method: "POST", body: "{}"});
+    setLog(data.log && data.log.length ? data.log : [data.message]);
+    await load();
+  } catch (e) {
+    setLog([`Помилка: ${e.message}`]);
+  }
+}
+load();
 </script>
 </body>
 </html>
